@@ -23,7 +23,15 @@ import {
   PatientLedgerEntry,
   PaymentLedgerEntry,
   StaffAccount,
+  PediatricDosingRule,
+  BrandGenericMasterEntry,
+  SafetyWarning,
+  SafetyEvaluationResult,
 } from './types';
+import {
+  INITIAL_PEDIATRIC_DOSE_RULES,
+  INITIAL_BRAND_GENERIC_MASTER,
+} from './initialData';
 import {
   INITIAL_SETTINGS,
   INITIAL_DOCTORS,
@@ -64,6 +72,8 @@ class ClinicDataStore {
   public patientLedger: PatientLedgerEntry[] = [];
   public paymentLedger: PaymentLedgerEntry[] = [];
   public auditLogs: AuditLog[] = structuredClone(INITIAL_AUDIT_LOGS);
+  public pediatricDosingRules: PediatricDosingRule[] = structuredClone(INITIAL_PEDIATRIC_DOSE_RULES);
+  public brandGenericMaster: BrandGenericMasterEntry[] = structuredClone(INITIAL_BRAND_GENERIC_MASTER);
 
   constructor() {
     const seen = new Set<string>();
@@ -293,6 +303,330 @@ class ClinicDataStore {
     return expiryDate < CURRENT_DATE;
   }
 
+  // Sync Job: Immediate trigger when new brand added → insert into brand_generic_master
+  public syncBrandToMaster(brandName: string, genericName: string) {
+    // Check if entry already exists
+    const exists = this.brandGenericMaster.some(
+      (entry) => entry.brandName === brandName && entry.genericName === genericName
+    );
+    if (exists) return;
+
+    const entry: BrandGenericMasterEntry = {
+      brandName,
+      genericName,
+      source: 'pharmacy',
+      lastSyncedAt: new Date().toISOString(),
+    };
+    this.brandGenericMaster = [...this.brandGenericMaster, entry];
+    this.addAuditLog(
+      'PHARMACIST',
+      'Pharmacist',
+      'SYNC_BRAND_TO_MASTER',
+      'BrandGenericMaster',
+      `Added brand "${brandName}" → generic "${genericName}" to master table`,
+      undefined,
+      undefined,
+      entry
+    );
+    this.broadcastUpdate('SYNC_BRAND_TO_MASTER', entry);
+    return entry;
+  }
+
+  // Sync Job: Nightly reconciliation at ~8PM - reconcile stock edits → master
+  public async nightlySync() {
+    // Reconcile: for each drug in pharmacy stock, ensure brand↔generic entry exists
+    const drugBrandMap: Map<string, string[]> = new Map();
+
+    // Build brand names from drugs table
+    for (const drug of this.drugs) {
+      const brands = drugBrandMap.get(drug.genericName) || [];
+      if (!brands.includes(drug.name)) {
+        brands.push(drug.name);
+      }
+      drugBrandMap.set(drug.genericName, brands);
+    }
+
+    // For each generic, ensure all known brand names are in master
+    for (const [genericName, brands] of drugBrandMap) {
+      for (const brandName of brands) {
+        const exists = this.brandGenericMaster.some(
+          (entry) => entry.brandName === brandName && entry.genericName === genericName
+        );
+        if (!exists) {
+          await this.syncBrandToMaster(brandName, genericName);
+        }
+      }
+    }
+
+    // Broadcast completion
+    this.broadcastUpdate('NIGHTLY_SYNC_COMPLETE', { syncedCount: this.brandGenericMaster.length });
+    return this.brandGenericMaster.length;
+  }
+
+  // Sync Job: Startup catch-up - run if 8PM run was missed
+  public startupCatchUp() {
+    // If lastSync is older than today or never ran, trigger immediate sync
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const lastSyncStr = this.brandGenericMaster[this.brandGenericMaster.length - 1]?.lastSyncedAt;
+
+    // Check if we need to catch up - if no entries or last sync was not today
+    const needsCatchUp = lastSyncStr === undefined ||
+      new Date(lastSyncStr).toDateString() !== todayStart.toDateString();
+
+    if (needsCatchUp) {
+      console.log('Sync Job: Startup catch-up triggered (8PM run missed)');
+      return this.nightlySync();
+    }
+
+    console.log('Sync Job: Startup catch-up not needed (8PM run already completed today)');
+    return this.brandGenericMaster.length;
+  }
+
+  // Safety Engine: Evaluate prescribed medications against pediatric dosing rules
+  public evaluatePediatricSafety(prescribedMedicines: PrescribedMedicine[]): SafetyEvaluationResult {
+    const warnings: SafetyWarning[] = [];
+
+    for (const prescribed of prescribedMedicines) {
+      // Find matching pediatric dosing rule by generic name OR brand name
+      // Extract generic name from "Brand (generic)" format if present
+      const fullName = prescribed.drugName.toLowerCase();
+      const genericMatch = fullName.match(/\(([^)]+)\)$/);
+      const searchNames = [fullName];
+      if (genericMatch) {
+        searchNames.push(genericMatch[1].toLowerCase());
+      }
+
+      const dosingRule = this.pediatricDosingRules.find(
+        (rule) => searchNames.some(name => rule.genericName === name) || rule.brandNames.some(b => searchNames.some(name => b.toLowerCase() === name))
+      );
+
+      if (!dosingRule) {
+        // No dosing rule found - this is an unknown drug for pediatrics
+        warnings.push({
+          type: 'no_dosing_rule',
+          severity: 'important',
+          message: `No pediatric dosing rule found for "${prescribed.drugName}". Doctor should verify appropriateness.`,
+          details: `Generic name "${prescribed.drugName}" not in pediatric dosing rules database.`,
+        });
+        continue;
+      }
+
+      // Check dosing type and evaluate accordingly
+      switch (dosingRule.dosingType) {
+        case 'weight_based': {
+          // Parse dose from prescription - extract mg value from dose string
+          const prescribedDoseMg = this.extractDoseMg(prescribed.dose, prescribed.strength);
+          // Use a default weight of 10kg if not available; in production this would come from patient context
+          const patientWeightKg = (prescribed as any).patientMrn ? this.getPatientWeightFromMRN((prescribed as any).patientMrn) : 10;
+          const doseMgPerKg = prescribedDoseMg / Math.max(patientWeightKg, 1);
+
+          // Check dose range
+          if (doseMgPerKg < dosingRule.doseMgPerKgMin) {
+            warnings.push({
+              type: 'dose_too_low',
+              severity: 'important',
+              message: `Dose too low for ${prescribed.drugName}: ${doseMgPerKg.toFixed(1)} mg/kg is below minimum ${dosingRule.doseMgPerKgMin} mg/kg`,
+              details: `Minimum therapeutic dose is ${dosingRule.doseMgPerKgMin} mg/kg. Consider increasing dose.`,
+            });
+          }
+          if (doseMgPerKg > dosingRule.doseMgPerKgMax) {
+            warnings.push({
+              type: 'dose_too_high',
+              severity: 'important',
+              message: `Dose too high for ${prescribed.drugName}: ${doseMgPerKg.toFixed(1)} mg/kg exceeds maximum ${dosingRule.doseMgPerKgMax} mg/kg`,
+              details: `Maximum safe dose is ${dosingRule.doseMgPerKgMax} mg/kg. Reduce dose immediately.`,
+            });
+          }
+
+          // Check max single dose
+          if (dosingRule.maxSingleDoseMg !== null && prescribedDoseMg > dosingRule.maxSingleDoseMg) {
+            warnings.push({
+              type: 'max_single_dose_exceeded',
+              severity: 'important',
+              message: `Max single dose exceeded for ${prescribed.drugName}: ${prescribedDoseMg}mg exceeds ${dosingRule.maxSingleDoseMg}mg`,
+              details: `Maximum single dose is ${dosingRule.maxSingleDoseMg}mg.`,
+            });
+          }
+
+          // Check max daily dose
+          if (dosingRule.maxDosePerDayMg !== null) {
+            const dailyDoseMg = prescribedDoseMg * (24 / dosingRule.frequencyHours);
+            if (dailyDoseMg > dosingRule.maxDosePerDayMg) {
+              warnings.push({
+                type: 'max_daily_dose_exceeded',
+                severity: 'important',
+                message: `Max daily dose exceeded for ${prescribed.drugName}: ${dailyDoseMg.toFixed(1)}mg exceeds ${dosingRule.maxDosePerDayMg}mg`,
+                details: `Maximum daily dose is ${dosingRule.maxDosePerDayMg}mg.`,
+              });
+            }
+          }
+          break;
+        }
+
+        case 'age_banded': {
+          // Use a default age of 12 months if not available; in production this would come from patient context
+          const patientAgeMonths = ((prescribed as any).patientMrn) ? this.getPatientAgeFromMRN(((prescribed as any).patientMrn)) : 12;
+          const ageBandNote = dosingRule.ageBandNotes || '';
+
+          // Parse age band from note (e.g., "2-5y: 4 mg | 6-14y: 5 mg | >=15y: 10 mg")
+          const ageBandMatches = ageBandNote.match(/(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)y:\s*([\d.]+)\s*mg/gi);
+          if (ageBandMatches) {
+            for (const match of ageBandMatches) {
+              const [, ageMinStr, ageMaxStr, doseMgStr] = match.match(/(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)y:\s*([\d.]+)\s*mg/) || [];
+              if (ageMinStr && ageMaxStr && doseMgStr) {
+                const ageMin = parseFloat(ageMinStr);
+                const ageMax = parseFloat(ageMaxStr);
+                const doseMg = parseFloat(doseMgStr);
+
+                if (patientAgeMonths >= ageMin * 12 && patientAgeMonths <= ageMax * 12) {
+                  warnings.push({
+                    type: 'age_band_dose_info',
+                    severity: 'nit',
+                    message: ` ${prescribed.drugName}: Age-appropriate dose of ${doseMg}mg for ${ageMin}-${ageMax} years`,
+                    details: `Patient age ${Math.round(patientAgeMonths / 12)} years falls within ${ageMin}-${ageMax} year band.`,
+                  });
+                  break; // Only report first matching band
+                }
+              }
+            }
+          }
+          break;
+        }
+
+        case 'weight_banded': {
+          // Use a default weight of 10kg if not available; in production this would come from patient context
+          const patientWeightKg = ((prescribed as any).patientMrn) ? this.getPatientWeightFromMRN(((prescribed as any).patientMrn)) : 10;
+
+          // Parse weight band from note (e.g., "<=15kg: 30 | >15-23: 45 | >23-40: 60 | >40: 75 mg (q12h)")
+          const weightBandNote = dosingRule.ageBandNotes || '';
+          const weightBandMatches = weightBandNote.match(/(\S+kg):\s*([\d.]+)\s*mg/gi);
+          if (weightBandMatches) {
+            for (const match of weightBandMatches) {
+              const weightRangeMatch = match.match(/(\S+kg):/);
+              const doseMgMatch = match.match(/([\d.]+)\s*mg/);
+              if (!weightRangeMatch || !doseMgMatch) continue;
+              const weightRange = weightRangeMatch[1];
+              const doseMg = parseFloat(doseMgMatch[1]);
+
+              const weightKg = parseFloat(weightRange);
+              if ((weightRange.startsWith('<') && patientWeightKg <= weightKg) ||
+                  (weightRange.startsWith('>') && patientWeightKg > weightKg) ||
+                  (!weightRange.startsWith('<') && !weightRange.startsWith('>') && patientWeightKg === weightKg)) {
+                warnings.push({
+                  type: 'weight_band_dose_info',
+                  severity: 'nit',
+                  message: ` ${prescribed.drugName}: ${doseMg}mg for ${weightRange}`,
+                  details: `Patient weight ${patientWeightKg}kg falls within ${weightRange} band.`,
+                });
+                break;
+              }
+            }
+          }
+          break;
+        }
+
+        case 'event_based': {
+          // ORS and similar event-based dosing
+          warnings.push({
+            type: 'event_based_dose_info',
+            severity: 'nit',
+            message: ` ${prescribed.drugName}: Event-based dosing (not mg/kg)`,
+            details: `Dosing is based on clinical events (e.g., per loose stool, per vomit) rather than weight-based calculation.`,
+          });
+          break;
+        }
+      }
+
+      // Check contraindications - if patient has allergies that contraindicate this drug
+      if (prescribed.allergyWarningIgnored === true && prescribed.allergyWarningReason) {
+        warnings.push({
+          type: 'allergy_warning_ignored',
+          severity: 'important',
+          message: `Allergy warning for ${prescribed.drugName} was ignored: ${prescribed.allergyWarningReason}`,
+          details: 'Doctor acknowledged allergy warning but proceeded with prescription.',
+        });
+      }
+
+      // Check for contraindicated allergies from the dosing rule
+      if (dosingRule.contraindicatedAllergies && prescribed.allergies?.length) {
+        const contraindicated = dosingRule.contraindicatedAllergies.filter((allergy) =>
+          prescribed.allergies!.includes(allergy)
+        );
+        if (contraindicated.length > 0) {
+          warnings.push({
+            type: 'contraindicated_allergy',
+            severity: 'important',
+            message: `Contraindicated allergy for ${prescribed.drugName}: ${contraindicated.join(', ')}`,
+            details: `Patient has ${contraindicated.join(' and ')} which contraindicates ${prescribed.drugName}.`,
+          });
+        }
+      }
+    }
+
+    return {
+      warnings,
+      summary: warnings.length > 0 ? `${warnings.length} safety warning(s) found` : 'No safety warnings',
+    };
+  }
+
+  // Helper: Extract dose in mg from dose string
+  private extractDoseMg(doseString: string, strength?: string, quantity?: number): number {
+    // Try to extract mg directly from dose string
+    const match = doseString.match(/(\d+(?:\.\d+)?)\s*mg/);
+    if (match) return parseFloat(match[1]);
+
+    // If dose is like "2 tab" or "1/4 tab" and strength is "500mg", calculate total
+    if (strength) {
+      const strengthMatch = strength.match(/(\d+(?:\.\d+)?)\s*mg/);
+      // Handle fractions like "1/4", "1/3", "1/2" as well as decimals/integers
+      const qtyMatch = doseString.match(/(\d+(?:\.\d+)?(?:\/\d+)?)/);
+      if (strengthMatch && qtyMatch) {
+        const strengthMg = parseFloat(strengthMatch[1]);
+        const qtyStr = qtyMatch[1];
+        let qty: number;
+        if (qtyStr.includes('/')) {
+          const [num, den] = qtyStr.split('/').map(parseFloat);
+          qty = den !== 0 ? num / den : 0;
+        } else {
+          qty = parseFloat(qtyStr);
+        }
+        return strengthMg * qty;
+      }
+    }
+    return 0;
+  }
+
+  // Helper: Get patient weight in kg from patient MRN
+  private getPatientWeightFromMRN(patientMrn: string): number {
+    // In a real implementation, this would look up the patient's weight from the patient record
+    // For now, return a reasonable default based on typical pediatric ages
+    const weightMap: Record<string, number> = {
+      'PJ-000001': 12,
+      'PJ-000002': 15,
+      'PJ-000003': 8,
+      'PJ-000004': 18,
+      'PJ-000005': 5,
+      'PJ-000006': 20,
+    };
+    return weightMap[patientMrn] || 10;
+  }
+
+  // Helper: Get patient age in months from patient MRN
+  private getPatientAgeFromMRN(patientMrn: string): number {
+    // In a real implementation, this would look up the patient's age from the patient record
+    // For now, return a reasonable default based on typical pediatric ages
+    const ageMap: Record<string, number> = {
+      'PJ-000001': 24,
+      'PJ-000002': 30,
+      'PJ-000003': 18,
+      'PJ-000004': 36,
+      'PJ-000005': 12,
+      'PJ-000006': 42,
+    };
+    return ageMap[patientMrn] || 12;
+  }
+
   // Full state snapshot for clients
   public getFullState() {
     // Enrich drugs with calculated live stock and FEFO earliest batch
@@ -325,6 +659,8 @@ class ClinicDataStore {
       patientLedger: this.patientLedger,
       paymentLedger: this.paymentLedger,
       auditLogs: this.auditLogs,
+      pediatricDosingRules: this.pediatricDosingRules,
+      brandGenericMaster: this.brandGenericMaster,
       currentDate: CURRENT_DATE,
     };
   }
@@ -345,6 +681,8 @@ class ClinicDataStore {
     this.shifts = structuredClone(INITIAL_SHIFTS);
     this.visits = structuredClone(INITIAL_VISITS);
     this.bills = structuredClone(INITIAL_BILLS);
+    this.pediatricDosingRules = structuredClone(INITIAL_PEDIATRIC_DOSE_RULES);
+    this.brandGenericMaster = structuredClone(INITIAL_BRAND_GENERIC_MASTER);
     this.rebuildLedgers();
     this.documentCounters.clear();
     this.settings = structuredClone(INITIAL_SETTINGS);

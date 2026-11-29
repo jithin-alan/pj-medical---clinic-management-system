@@ -188,6 +188,7 @@ export interface PrescribedMedicine {
   dispensedBatchExpiry?: string;
   allergyWarningIgnored?: boolean;
   allergyWarningReason?: string;
+  allergies?: string[];
 }
 
 export interface LabTestCatalogueItem {
@@ -472,6 +473,46 @@ export interface AuditLog {
   beforeValue?: any;
   afterValue?: any;
   details: string;
+}
+
+export interface PediatricDosingRule {
+  genericName: string;
+  brandNames: string[];
+  doseMgPerKgMin: number;
+  doseMgPerKgMax: number;
+  frequencyHours: number;
+  maxDosePerDayMg: number | null;
+  maxSingleDoseMg: number | null;
+  minAgeMonths: number;
+  maxAgeYears: number;
+  weightBandKgMin?: number;
+  weightBandKgMax?: number;
+  ageBandNotes?: string;
+  dosingType: 'weight_based' | 'age_banded' | 'weight_banded' | 'event_based';
+  route: 'oral' | 'IV' | 'neb' | 'PR' | 'topical';
+  notes?: string;
+  source: 'curated' | 'openfda' | 'who';
+  isActive: boolean;
+  contraindicatedAllergies?: string[];
+}
+
+export interface BrandGenericMasterEntry {
+  brandName: string;
+  genericName: string;
+  source: 'pharmacy' | 'manual' | 'openfda';
+  lastSyncedAt: string;
+}
+
+export interface SafetyWarning {
+  type: 'no_dosing_rule' | 'dose_too_low' | 'dose_too_high' | 'max_single_dose_exceeded' | 'max_daily_dose_exceeded' | 'age_band_dose_info' | 'weight_band_dose_info' | 'event_based_dose_info' | 'allergy_warning_ignored' | 'contraindicated_allergy';
+  severity: 'important' | 'nit';
+  message: string;
+  details?: string;
+}
+
+export interface SafetyEvaluationResult {
+  warnings: SafetyWarning[];
+  summary: string;
 }
 
 export interface ClinicalTemplate {

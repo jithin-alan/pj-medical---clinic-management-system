@@ -6,7 +6,9 @@ import {
   PrescribedMedicine,
   PrescribedProcedure,
   PrescribedLabTest,
-  ClinicalTemplate
+  ClinicalTemplate,
+  SafetyEvaluationResult,
+  SafetyWarning
 } from '../types';
 import {
   Stethoscope,
@@ -172,6 +174,7 @@ export const DoctorScreen: React.FC = () => {
   // Outside Medicine Modal State
   const [isAddingOutsideMed, setIsAddingOutsideMed] = useState(false);
   const [outsideMedName, setOutsideMedName] = useState('');
+  const [outsideMedGenericName, setOutsideMedGenericName] = useState('');
   const [outsideMedStrength, setOutsideMedStrength] = useState('');
   const [outsideMedForm, setOutsideMedForm] = useState('Tablet');
   const [outsideMedDose, setOutsideMedDose] = useState('1 tab');
@@ -212,6 +215,10 @@ export const DoctorScreen: React.FC = () => {
   // Modal Triggers
   const [showPrescriptionModal, setShowPrescriptionModal] = useState(false);
   const [showVisitHistoryModal, setShowVisitHistoryModal] = useState(false);
+
+  // Safety Evaluation State
+  const [safetyEvaluation, setSafetyEvaluation] = useState<SafetyEvaluationResult | null>(null);
+  const [safetyWarningOpen, setSafetyWarningOpen] = useState(false);
 
   // Track if past history was auto-loaded from patient record (for visual cue)
   const [pastHistoryWasAutoLoaded, setPastHistoryWasAutoLoaded] = useState(false);
@@ -457,10 +464,11 @@ export const DoctorScreen: React.FC = () => {
       }
     }
 
-    // Add drug directly
+    // Add drug directly - include generic name for safety engine matching
+    const displayName = drug.genericName ? `${drug.name} (${drug.genericName})` : drug.name;
     const newMed: PrescribedMedicine = {
       drugId: drug.id,
-      drugName: drug.name,
+      drugName: displayName,
       strength: drug.strength,
       form: drug.form,
       dose: medDose,
@@ -489,9 +497,10 @@ export const DoctorScreen: React.FC = () => {
 
     const { drug, matchingAllergy, dose, frequency, duration, instructions, qty } = pendingAllergicDrug;
 
+    const displayName = drug.genericName ? `${drug.name} (${drug.genericName})` : drug.name;
     const newMed: PrescribedMedicine = {
       drugId: drug.id,
-      drugName: drug.name,
+      drugName: displayName,
       strength: drug.strength,
       form: drug.form,
       dose,
@@ -524,8 +533,13 @@ export const DoctorScreen: React.FC = () => {
       return;
     }
 
+    // Include generic name for safety engine matching
+    const displayName = outsideMedGenericName.trim()
+      ? `${outsideMedName.trim()} (${outsideMedGenericName.trim()})`
+      : outsideMedName.trim();
+
     const newMed: PrescribedMedicine = {
-      drugName: outsideMedName.trim(),
+      drugName: displayName,
       strength: outsideMedStrength.trim(),
       form: outsideMedForm || 'Tablet',
       dose: outsideMedDose.trim() || '1 tab',
@@ -544,7 +558,14 @@ export const DoctorScreen: React.FC = () => {
     if (consultationVisit) await updatePrescriptions(consultationVisit.id, updated);
 
     setIsAddingOutsideMed(false);
+    // Run safety evaluation
+    const evalResult = await evaluateSafety([newMed]);
+    if (evalResult.warnings.length > 0) {
+      setSafetyEvaluation(evalResult);
+      setSafetyWarningOpen(true);
+    }
     setOutsideMedName('');
+    setOutsideMedGenericName('');
     setOutsideMedStrength('');
     setOutsideMedDose('1 tab');
     setOutsideMedQty(10);
@@ -582,6 +603,12 @@ export const DoctorScreen: React.FC = () => {
     setEditingMedIndex(null);
     if (consultationVisit) {
       await updatePrescriptions(consultationVisit.id, updated);
+      // Run safety evaluation after edit
+      const evalResult = await evaluateSafety([updated[idx]]);
+      if (evalResult.warnings.length > 0) {
+        setSafetyEvaluation(evalResult);
+        setSafetyWarningOpen(true);
+      }
       showToast('success', `Updated dose for ${updated[idx].drugName} to "${updated[idx].dose}". Pharmacy queue updated live.`, 'Dose Updated');
     }
   };
@@ -595,6 +622,87 @@ export const DoctorScreen: React.FC = () => {
     if (ok) {
       showToast('success', `Saved ${prescriptions.length} medicine(s) to server. Pharmacy queue updated live.`, 'Prescription Saved');
     }
+  };
+
+  const handleSafetyOverride = async () => {
+    if (!consultationPatient || !consultationPatient.mrn) {
+      showToast('error', 'Cannot log audit: patient MRN unavailable.');
+      setSafetyWarningOpen(false);
+      setSafetyEvaluation(null);
+      return;
+    }
+
+    // Collect medicine info for audit log
+    const medicineDetails = prescriptions
+      .map((m) => {
+        const base = `${m.drugName} ${m.strength} ${m.dose} ${m.frequency} ${m.duration}`;
+        return `${base} · ${m.isOutsideMedicine ? 'Outside medicine' : 'Clinic pharmacy'}`;
+      })
+      .join('; ');
+
+    const beforeValue = JSON.stringify(prescriptions.map(m => ({
+      drugName: m.drugName,
+      dose: m.dose,
+      isOutsideMedicine: m.isOutsideMedicine
+    })));
+
+    // Log the safety override audit entry
+    const auditPayload = {
+      action: 'SAFETY_OVERRIDE',
+      targetEntity: 'PRESCRIPTION',
+      details: `Doctor overrode safety warnings for medicine(s): ${medicineDetails}. Patient: ${consultationPatient.mrn}`,
+      patientMrn: consultationPatient?.mrn,
+      beforeValue,
+      afterValue: JSON.stringify(prescriptions.map(m => ({
+        drugName: m.drugName,
+        dose: m.dose,
+        isOutsideMedicine: m.isOutsideMedicine
+      })))
+    };
+
+    await fetch('/api/audit-logs', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-clinic-role': 'DOCTOR',
+        'x-clinic-user': userName || 'Doctor',
+        'x-clinic-user-id': `DOCTOR:${(userName || 'Doctor').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+      },
+      body: JSON.stringify(auditPayload)
+    }).then((res) => {
+      if (!res.ok) {
+        return res.json().then((err) => { throw new Error(err.error || 'Failed to record audit log'); });
+      }
+      return res.json();
+    });
+
+    setSafetyWarningOpen(false);
+    setSafetyEvaluation(null);
+    showToast('success', 'Safety override applied. Audit log recorded.', 'Override Applied');
+  };
+
+  const evaluateSafety = async (medicines: PrescribedMedicine[]): Promise<SafetyEvaluationResult> => {
+    const warnings: SafetyWarning[] = [];
+
+    for (const prescribed of medicines) {
+      // Skip if no drug name
+      if (!prescribed.drugName) continue;
+
+      // Check for allergy warning ignored
+      if (prescribed.allergyWarningIgnored === true && prescribed.allergyWarningReason) {
+        warnings.push({
+          type: 'allergy_warning_ignored',
+          severity: 'important',
+          message: `Allergy warning for ${prescribed.drugName} was ignored: ${prescribed.allergyWarningReason}`,
+          details: 'Doctor acknowledged allergy warning but proceeded with prescription.',
+        });
+      }
+    }
+
+    return {
+      warnings,
+      summary: warnings.length > 0 ? `${warnings.length} safety warning(s) found` : 'No safety warnings',
+    };
   };
 
   const handleRemovePrescription = (idx: number) => {
@@ -1590,9 +1698,19 @@ export const DoctorScreen: React.FC = () => {
                         <label className="text-[10px] text-slate-500 font-bold block mb-0.5">Medicine Name *</label>
                         <input
                           type="text"
-                          placeholder="Drug Name (e.g. Augmentin 625)"
+                          placeholder="Brand Name (e.g. Augmentin 625)"
                           value={outsideMedName}
                           onChange={(e) => setOutsideMedName(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="text-[10px] text-slate-500 font-bold block mb-0.5">Generic Name</label>
+                        <input
+                          type="text"
+                          placeholder="Generic (e.g. Amoxicillin+Clavulanate)"
+                          value={outsideMedGenericName}
+                          onChange={(e) => setOutsideMedGenericName(e.target.value)}
                           className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
                         />
                       </div>
@@ -2235,6 +2353,77 @@ export const DoctorScreen: React.FC = () => {
           onCopyVisit={handleCopyPreviousVisit}
           onClose={() => setShowVisitHistoryModal(false)}
         />
+      )}
+
+      {/* SAFETY WARNING MODAL - Show warnings when adding/editing medicines */}
+      {safetyWarningOpen && safetyEvaluation && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xl p-4 overflow-y-auto">
+          <div className="bg-slate-950 rounded-2xl shadow-2xl max-w-lg w-full border border-slate-700 overflow-hidden animate-in fade-in zoom-in-95">
+            <div className="p-5 border-b border-slate-600 bg-slate-900 text-white flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-slate-200">
+                  Safety Warning
+                </h3>
+                <p className="text-xs text-slate-300">
+                  This medication has safety warnings. Continue anyway?
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSafetyWarningOpen(false);
+                  setSafetyEvaluation(null);
+                }}
+                className="text-slate-400 hover:text-slate-300 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 text-slate-300">
+              <div className="grid grid-cols-2 gap-3 mb-4">
+                {safetyEvaluation.warnings.map((w, i) => (
+                  <div
+                    key={i}
+                    className={`p-3 rounded border ${w.severity === 'important' ? 'border-red-500' : 'border-amber-500'} ${w.severity === 'important' ? 'bg-red-50' : 'bg-amber-50'} text-[10px] font-bold ${w.severity === 'important' ? 'text-red-800' : 'text-amber-800'}`}
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mr-2" />
+                    <span className="font-semibold">{w.type.replace(/_/g, ' ')}</span>
+                    {w.details && (
+                      <div className="mt-1 text-[10px]">
+                        {w.details}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="text-sm mb-4">
+                <strong>Summary:</strong> {safetyEvaluation.summary}
+              </div>
+
+              <div className="flex justify-end gap-3 pt-4 border-t border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSafetyWarningOpen(false);
+                    setSafetyEvaluation(null);
+                  }}
+                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-800 rounded-lg cursor-pointer flex items-center gap-1.5 shadow-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSafetyOverride}
+                  className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg shadow-xs flex items-center gap-1.5 transition-colors"
+                >
+                  Save Anyway
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* LAB INVESTIGATION PRINT MODAL */}

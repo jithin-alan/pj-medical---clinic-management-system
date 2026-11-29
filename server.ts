@@ -65,6 +65,49 @@ app.get('/api/state', (req: Request, res: Response) => {
   res.json(clinicStore.getFullState());
 });
 
+// Record safety override and other audit events via API
+app.post('/api/audit-logs', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { action, targetEntity, details, patientMrn, beforeValue, afterValue } = req.body;
+  if (!action || !targetEntity) {
+    return res.status(400).json({ error: 'action and targetEntity are required' });
+  }
+  const entry = clinicStore.addAuditLog(role, userName, action, targetEntity, details || '', patientMrn, beforeValue, afterValue);
+  res.json({ success: true, auditLogId: entry.id });
+});
+
+// Test pediatric safety evaluation
+app.post('/api/test/safety', (req: Request, res: Response) => {
+  const { medicines } = req.body;
+  if (!medicines || !Array.isArray(medicines)) {
+    return res.status(400).json({ error: 'medicines array required' });
+  }
+  const result = clinicStore.evaluatePediatricSafety(medicines);
+  res.json(result);
+});
+
+// Test brand sync
+app.post('/api/test/sync-brand', (req: Request, res: Response) => {
+  const { brandName, genericName } = req.body;
+  if (!brandName || !genericName) {
+    return res.status(400).json({ error: 'brandName and genericName required' });
+  }
+  const result = clinicStore.syncBrandToMaster(brandName, genericName);
+  res.json({ success: true, entry: result });
+});
+
+// Test nightly sync
+app.post('/api/test/nightly-sync', async (req: Request, res: Response) => {
+  const count = await clinicStore.nightlySync();
+  res.json({ success: true, syncedCount: count });
+});
+
+// Test startup catch-up
+app.post('/api/test/startup-catchup', (req: Request, res: Response) => {
+  const count = clinicStore.startupCatchUp();
+  res.json({ success: true, syncedCount: count });
+});
+
 // Record print and reprint events against the immutable audit trail.
 app.post('/api/documents/print', (req: Request, res: Response) => {
   const { role, userName } = getUserContext(req);
@@ -375,13 +418,30 @@ app.post('/api/tokens/:id/call', (req: Request, res: Response) => {
   if (!doctor) return res.status(400).json({ error: 'Doctor not found.' });
 
   // Check if doctor is already in a room
-  const docRoom = clinicStore.rooms.find((r) => r.id === doctor.roomId && (r.occupiedByDoctorId === null || r.occupiedByDoctorId === doctorId));
-  // Find the doctor's scheduled room if available, otherwise any free room
-  const freeRoom = docRoom || clinicStore.rooms.find((r) => r.occupiedByDoctorId === null);
+  // First try: doctor's scheduled room if it's free or already assigned to this doctor
+  const docRoom = clinicStore.rooms.find((r) => r.id === doctor.roomId);
+  const doctorInScheduledRoom = docRoom && (docRoom.occupiedByDoctorId === null || docRoom.occupiedByDoctorId === doctorId);
 
-  if (!freeRoom) {
+  // Find any room that's completely free
+  const freeRoom = clinicStore.rooms.find((r) => r.occupiedByDoctorId === null);
+
+  if (doctorInScheduledRoom) {
+    // Doctor is in their scheduled room (or it's free) — use it
+    freeRoom = docRoom!;
+  } else if (freeRoom) {
+    // Doctor's scheduled room is occupied by someone else; assign a different free room
+    // freeRoom already identified above
+  } else {
+    // No room at all is free — return clear error showing room status
+    const roomStatus = clinicStore.rooms.map((r) => ({
+      roomId: r.id,
+      roomName: r.name,
+      occupiedBy: r.occupiedByDoctorId ? clinicStore.doctors.find((d) => d.id === r.occupiedByDoctorId)?.name : 'Free',
+    }));
     return res.status(409).json({
-      error: 'Both Room 1 and Room 2 are currently occupied! Please finish consultation in the occupied room first.',
+      error: 'Both Room 1 and Room 2 are currently occupied.',
+      roomStatus,
+      message: 'Please finish the ongoing consultation in the occupied room before calling a new patient.',
     });
   }
 
