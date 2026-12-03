@@ -166,6 +166,8 @@ export interface DrugItem {
   earliestBatchNumber?: string | null;
   earliestExpiryDate?: string | null;
   isNearExpiry?: boolean;
+  hsnCode?: string;
+  taxRate?: number;
 }
 
 export interface PrescribedMedicine {
@@ -281,15 +283,22 @@ export interface BillItem {
   name: string;
   description?: string;
   serviceCode?: string;
+  hsnCode?: string;
   qty: number;
   unit?: string;
   unitPrice: number;
   discountAmount?: number;
   subtotal?: number;
+  taxRate?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  igstAmount?: number;
   total: number;
   dose?: string;
   duration?: string;
   returnedQty?: number;
+  itemType?: 'medication' | 'procedure';
+  notes?: string;
 }
 
 export interface DocumentCounter {

@@ -87,14 +87,21 @@ export const PharmacyScreen: React.FC = () => {
       const hasInHouseMedicine = visit.prescriptions?.some(
         (medicine) => !medicine.isOutsideMedicine
       );
-      if (!hasInHouseMedicine) return false;
+
+      // Check for unbilled procedures (pharmacy-administered: injections, procedures)
+      const hasUnbilledProcedures = (visit.procedureOrders || []).some(
+        (proc) => !proc.billed && proc.status !== 'GIVEN'
+      );
+
+      if (!hasInHouseMedicine && !hasUnbilledProcedures) return false;
 
       // Keep the patient in dispensing until the pharmacy bill is generated,
       // including after all medicines have been dispensed.
       return (
         visit.status === 'waiting_pharmacy' ||
         visit.status === 'procedure_billing_pending' ||
-        visit.status === 'nurse_check_pending'
+        visit.status === 'nurse_check_pending' ||
+        hasUnbilledProcedures // Include visits with unbilled procedures even if no medicines
       );
     });
   }, [visits]);
@@ -737,7 +744,7 @@ export const PharmacyScreen: React.FC = () => {
                     <div className="mt-1 font-bold text-sm text-slate-900 truncate">{patient?.name}</div>
                     <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-500">
                       <span className="font-mono">{patient?.mrn}</span>
-                      <span>{medicines.length} med{medicines.length === 1 ? '' : 's'}</span>
+                      <span>{medicines.length} med{medicines.length === 1 ? '' : 's'}, <span className="font-medium text-teal-600">{(activeVisit.procedureOrders || []).filter((p) => !p.billed && p.status !== 'GIVEN').length} procs</span></span>
                     </div>
                   </button>
                 );
@@ -755,10 +762,17 @@ export const PharmacyScreen: React.FC = () => {
               const allPrescriptions = activeVisit.prescriptions || [];
               const clinicMeds = allPrescriptions.filter((medicine) => !medicine.isOutsideMedicine);
               const dispensedMeds = clinicMeds.filter((medicine) => medicine.dispensed);
-              const billableTotal = dispensedMeds.reduce(
+              const unbilledProcedures = (activeVisit.procedureOrders || []).filter((p) => !p.billed && p.status !== 'GIVEN');
+
+              const medsTotal = dispensedMeds.reduce(
                 (sum, medicine) => sum + (medicine.qtyDispensed || medicine.qtyToDispense || 1) * (medicine.unitPrice || 0),
                 0
               );
+              const proceduresTotal = unbilledProcedures.reduce(
+                (sum, proc) => sum + proc.totalPrice,
+                0
+              );
+              const billableTotal = medsTotal + proceduresTotal;
 
               return (
                 <>
@@ -900,15 +914,15 @@ export const PharmacyScreen: React.FC = () => {
 
                   {/* Billing footer */}
                   <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-3 py-2.5">
-                    {dispensedMeds.length === 0 ? (
+                    {dispensedMeds.length === 0 && unbilledProcedures.length === 0 ? (
                       <div className="h-14 flex items-center justify-center text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-                        Dispense at least one clinic medicine to enable billing.
+                        Dispense at least one clinic medicine or complete unbilled procedures to enable billing.
                       </div>
                     ) : (
                       <form onSubmit={handleGeneratePharmacyBill} className="grid grid-cols-[auto_minmax(210px,1fr)_auto_auto] gap-3 items-end">
                         <div>
                           <div className="text-[9px] uppercase font-bold text-slate-500 mb-1">Items</div>
-                          <div className="h-9 px-3 flex items-center rounded-lg border border-slate-200 bg-white font-bold text-slate-700">{dispensedMeds.length}</div>
+                          <div className="h-9 px-3 flex items-center rounded-lg border border-slate-200 bg-white font-bold text-slate-700">{dispensedMeds.length + unbilledProcedures.length}</div>
                         </div>
                         <div>
                           <div className="text-[9px] uppercase font-bold text-slate-500 mb-1">Payment</div>

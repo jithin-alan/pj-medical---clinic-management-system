@@ -12,6 +12,8 @@ import {
   PrescribedLabTest,
   ClinicalTemplate,
   DrugBatch,
+  DrugItem,
+  ProcedureCatalogueItem,
   PatientStage,
   ShiftRecord,
   ShiftType
@@ -1134,27 +1136,76 @@ app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
   if (!visit || !patient) return res.status(404).json({ error: 'Visit or patient not found.' });
 
   const billableMeds = visit.prescriptions.filter((p) => !p.isOutsideMedicine && p.dispensed);
-  if (billableMeds.length === 0) {
-    return res.status(400).json({ error: 'No dispensed clinic medicines available to bill.' });
+  const unbilledProcedures = (visit.procedureOrders || []).filter((p) => !p.billed && p.status !== 'GIVEN');
+
+  if (billableMeds.length === 0 && unbilledProcedures.length === 0) {
+    return res.status(400).json({ error: 'No dispensed clinic medicines or unbilled procedures available to bill.' });
   }
 
   const timestamp = new Date().toISOString();
+  const today = timestamp.slice(0, 10);
   const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('PHM', timestamp);
 
-  const items = billableMeds.map((m) => ({
-    name: `${m.drugName} (${m.strength}) [Batch: ${m.dispensedBatchNumber || 'FEFO'}]`,
-    qty: m.qtyDispensed || m.qtyToDispense || 1,
-    unitPrice: m.unitPrice || 0,
-    total: (m.qtyDispensed || m.qtyToDispense || 1) * (m.unitPrice || 0),
-    dose: m.dose || '',
-    duration: m.duration || '',
-  }));
+  const items: Bill['items'] = [];
+  let subtotal = 0;
 
-  const subtotal = items.reduce((acc, i) => acc + i.total, 0);
+  // Process medications - apply GST from drug taxRate (default 5%)
+  for (const med of billableMeds) {
+    const drug = clinicStore.drugs.find((d) => d.id === (med.drugId || '')) || { hsnCode: '998716' as string, taxRate: 5, unitPrice: med.unitPrice || 0 };
+    const taxRate = drug.taxRate ?? 5;
+    const hsnCode = drug.hsnCode ?? '998716';
+
+    const qty = med.qtyDispensed || med.qtyToDispense || 1;
+    const unitPrice = med.unitPrice || 0;
+    const total = qty * unitPrice;
+    const subtotalItem = total;
+    const taxAmount = subtotalItem * (taxRate / 100);
+    const halfTax = taxAmount / 2;
+
+    items.push({
+      name: `${med.drugName} (${med.strength}) [Batch: ${med.dispensedBatchNumber || 'FEFO'}]`,
+      drugId: med.drugId,
+      hsnCode,
+      qty,
+      unitPrice,
+      subtotal: subtotalItem,
+      taxRate,
+      cgstAmount: 0,
+      sgstAmount: 0,
+      igstAmount: 0,
+      total,
+      dose: med.dose || '',
+      duration: med.duration || '',
+      itemType: 'medication',
+    });
+    subtotal += subtotalItem;
+  }
+
+  // Process pharmacy-administered procedures/injections - GST = 0
+  for (const proc of unbilledProcedures) {
+    const qty = proc.qty || 1;
+    const unitPrice = proc.unitPrice || 0;
+    const total = qty * unitPrice;
+
+    items.push({
+      name: `[Procedure] ${proc.name}`,
+      qty,
+      unitPrice,
+      subtotal: total,
+      taxRate: 0,
+      cgstAmount: 0,
+      sgstAmount: 0,
+      igstAmount: 0,
+      total,
+      notes: proc.notes,
+      itemType: 'procedure',
+    });
+    subtotal += total;
+  }
 
   const activeShift = clinicStore.shifts.find(
     (s) => s.department === 'pharmacy' && s.status === 'open'
-  ) || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[1] || clinicStore.shifts[0] || { shiftType: 'Shift A' as ShiftType };
+  ) || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[0] || { shiftType: 'Shift A' as ShiftType };
 
   const pharmacyBill: Bill = {
     id: `bill-${Date.now()}`,
@@ -1177,15 +1228,25 @@ app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
     status: 'paid',
   };
 
+  // Update procedure orders status
+  unbilledProcedures.forEach((p) => { p.status = 'BILLED'; p.billed = true; p.billInvoiceNo = invoiceNo; });
+
   visit.status = 'completed';
   visit.completedAt = timestamp;
   visit.pharmacyBillId = invoiceNo;
+
+  // Build the items description for audit log
+  const itemDescriptions = items.map((i) => i.name).join(', ');
+  const procedureNotes = unbilledProcedures.length > 0
+    ? ` Includes ${unbilledProcedures.map((p) => `[Procedure] ${p.name}`).join(', ')}.`
+    : '';
+
   visit.stageHistory.push({
     stage: 'completed',
     timestamp,
     actorName: userName,
     actorRole: 'Pharmacist',
-    notes: `Pharmacy bill ${invoiceNo} paid (₹${subtotal} via ${(paymentMethod || 'cash').toUpperCase()}). Patient journey completed.`,
+    notes: `Pharmacy bill ${invoiceNo} paid (₹${subtotal} via ${(paymentMethod || 'cash').toUpperCase()}). Patient journey completed.${procedureNotes}`,
   });
 
   clinicStore.finalizeInvoiceDocument(pharmacyBill);
@@ -1196,7 +1257,7 @@ app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
     userName,
     'BILL_PHARMACY',
     `Invoice: ${invoiceNo}`,
-    `Pharmacy invoice ${invoiceNo} generated for ₹${subtotal} via ${(paymentMethod || 'cash').toUpperCase()} for token ${visit.tokenNumber} (${patient.name}). Items: ${items.map((i) => i.name).join(', ')}`,
+    `Pharmacy invoice ${invoiceNo} generated for ₹${subtotal} via ${(paymentMethod || 'cash').toUpperCase()} for token ${visit.tokenNumber} (${patient.name}). Items: ${itemDescriptions}`,
     patient.mrn,
     null,
     { invoiceNo, total: subtotal }
