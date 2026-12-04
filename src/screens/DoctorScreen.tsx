@@ -30,7 +30,8 @@ import {
   Edit2,
   HelpCircle,
   ExternalLink,
-  Search
+  Search,
+  X
 } from 'lucide-react';
 import { PatientJourneyBar } from '../components/PatientJourneyBar';
 import { PrescriptionPrintModal } from '../components/PrescriptionPrintModal';
@@ -53,6 +54,7 @@ export const DoctorScreen: React.FC = () => {
     currentDoctorId,
     setCurrentDoctorId,
     callNextToken,
+    returnVisitToQueue,
     saveCaseSheet,
     updatePrescriptions,
     updateProcedureOrders,
@@ -217,8 +219,18 @@ export const DoctorScreen: React.FC = () => {
   const [showVisitHistoryModal, setShowVisitHistoryModal] = useState(false);
 
   // Safety Evaluation State
+  type PendingSafetyAction = {
+    mode: 'add_inhouse' | 'add_outside' | 'edit_item' | 'save_all' | 'complete_consultation' | 'apply_template';
+    candidateMeds: PrescribedMedicine[];
+    targetIndices: number[];
+    toastMessage?: string;
+    completeAfterSave?: boolean;
+  };
   const [safetyEvaluation, setSafetyEvaluation] = useState<SafetyEvaluationResult | null>(null);
   const [safetyWarningOpen, setSafetyWarningOpen] = useState(false);
+  const [pendingSafetyAction, setPendingSafetyAction] = useState<PendingSafetyAction | null>(null);
+  const [modalMedDrafts, setModalMedDrafts] = useState<Record<number, { dose: string; frequency: string }>>({});
+  const [safetyChecking, setSafetyChecking] = useState(false);
 
   // Track if past history was auto-loaded from patient record (for visual cue)
   const [pastHistoryWasAutoLoaded, setPastHistoryWasAutoLoaded] = useState(false);
@@ -278,8 +290,64 @@ export const DoctorScreen: React.FC = () => {
   }, [consultationVisit?.id, consultationPatient?.pastHistory]);
 
   const handleCallNext = async () => {
+    if (activeVisit) {
+      showToast('warning', 'Finish or return the active consultation before calling another patient.');
+      return;
+    }
     const called = await callNextToken(currentDoctorId);
-    if (called) setIsCaseSheetOpen(true);
+    if (called) {
+      setSelectedSeenVisitId(null);
+      setIsSearchCaseSheetView(false);
+      setIsCaseSheetOpen(true);
+    }
+  };
+
+  const resetConsultationView = () => {
+    setIsCaseSheetOpen(false);
+    setSelectedSeenVisitId(null);
+    setIsSearchCaseSheetView(false);
+    setCaseSheet({
+      chiefComplaint: '',
+      history: '',
+      pastHistory: '',
+      vitals: { bp: '', pulse: '', temp: '', spo2: '', weight: '', respiratoryRate: '' },
+      examination: '',
+      diagnosis: '',
+      plan: '',
+    });
+    setPrescriptions([]);
+    setProcedureOrders([]);
+    setLabOrders([]);
+  };
+
+  const handleBackToQueue = () => {
+    const visitToReturn =
+      !isSearchCaseSheetView && consultationVisit?.status === 'with_doctor'
+        ? consultationVisit
+        : null;
+
+    if (!visitToReturn) {
+      resetConsultationView();
+      return;
+    }
+
+    showConfirm({
+      title: 'Return Patient to Queue?',
+      message: `Token ${visitToReturn.tokenNumber} will be returned to the waiting queue. Unsaved case-sheet changes will be discarded.`,
+      confirmLabel: 'Return to Queue',
+      isDestructive: true,
+      onConfirm: async () => {
+        if (await returnVisitToQueue(visitToReturn.id)) {
+          resetConsultationView();
+        }
+      },
+    });
+  };
+
+  const handleResumeActiveConsultation = () => {
+    setSelectedSeenVisitId(null);
+    setIsSearchCaseSheetView(false);
+    setIsCaseSheetOpen(true);
   };
 
   const handleSaveAllergies = async () => {
@@ -325,7 +393,7 @@ export const DoctorScreen: React.FC = () => {
       plan: prev.plan ? `${prev.plan}\n${tpl.plan}` : tpl.plan,
     }));
 
-    if (tpl.suggestedMeds) {
+    if (tpl.suggestedMeds && tpl.suggestedMeds.length > 0) {
       const newMeds: PrescribedMedicine[] = tpl.suggestedMeds.map((m) => ({
         drugName: m.drugName || '',
         strength: m.strength || '',
@@ -341,8 +409,14 @@ export const DoctorScreen: React.FC = () => {
         dispensed: false,
       }));
       const updated = [...prescriptions, ...newMeds];
-      setPrescriptions(updated);
-      if (consultationVisit) updatePrescriptions(consultationVisit.id, updated);
+      const startIndex = prescriptions.length;
+      const newIndices = newMeds.map((_, idx) => startIndex + idx);
+      void runSafetyCheckAndCommit({
+        mode: 'apply_template',
+        candidateMeds: updated,
+        targetIndices: newIndices,
+        toastMessage: `Applied template "${tpl.name}" to prescription.`,
+      });
     }
 
     if (tpl.suggestedProcedures) {
@@ -424,7 +498,188 @@ export const DoctorScreen: React.FC = () => {
     });
   };
 
-  const handleAddInHouseDrug = () => {
+  const getParsedVitalsWeightKg = (): number | null => {
+    const raw = caseSheet.vitals?.weight || '';
+    const parsed = parseFloat(raw);
+    return !Number.isNaN(parsed) && parsed > 0 ? parsed : null;
+  };
+
+  const getSafetyFingerprint = (med: PrescribedMedicine, allergies: string[]): string => {
+    return [
+      (med.drugName || '').trim().toLowerCase(),
+      (med.strength || '').trim().toLowerCase(),
+      (med.dose || '').trim().toLowerCase(),
+      (med.frequency || '').trim().toLowerCase(),
+      [...allergies].map((a) => a.trim().toLowerCase()).sort().join(','),
+    ].join('|');
+  };
+
+  const evaluateSafety = async (medicines: PrescribedMedicine[]): Promise<SafetyEvaluationResult> => {
+    try {
+      const response = await fetch('/api/test/safety', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          medicines,
+          patientContext: {
+            mrn: consultationPatient?.mrn,
+            patientId: consultationPatient?.id,
+            age: consultationPatient?.age,
+            weightKg: getParsedVitalsWeightKg(),
+            allergies: consultationPatient?.allergies || [],
+          },
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(`Safety evaluation failed (${response.status})`);
+      }
+      const data = (await response.json()) as SafetyEvaluationResult;
+      const importantWarnings = (data.warnings || []).filter((w) => w.severity === 'important');
+      return {
+        warnings: importantWarnings,
+        summary:
+          importantWarnings.length > 0
+            ? `${importantWarnings.length} safety warning(s) found`
+            : 'No safety warnings',
+      };
+    } catch (err) {
+      console.error('Safety evaluation error:', err);
+      return { warnings: [], summary: 'Safety check unavailable' };
+    }
+  };
+
+  const executeFinishConsultationFlow = async (finalMeds: PrescribedMedicine[]) => {
+    if (!consultationVisit) return;
+
+    const persistAndComplete = async () => {
+      const saved = await Promise.all([
+        saveCaseSheet(consultationVisit.id, caseSheet),
+        updatePrescriptions(consultationVisit.id, finalMeds),
+        updateProcedureOrders(consultationVisit.id, procedureOrders),
+        updateLabOrders(consultationVisit.id, labOrders),
+      ]);
+      if (!saved.every(Boolean)) {
+        showToast('error', 'Consultation was not finished because one or more clinical updates failed to save. Please retry.');
+        return;
+      }
+      if (consultationPatient) {
+        await updatePatientPastHistory(consultationPatient.id, caseSheet.pastHistory);
+      }
+      const finished = await finishConsultation(consultationVisit.id);
+      if (finished) setIsCaseSheetOpen(false);
+    };
+
+    if (!caseSheet.diagnosis.trim()) {
+      showConfirm({
+        title: 'Diagnosis is Blank',
+        message: 'You have not entered a diagnosis yet. Would you like to finish the consultation anyway?',
+        confirmLabel: 'Finish Anyway',
+        onConfirm: persistAndComplete,
+      });
+      return;
+    }
+
+    await persistAndComplete();
+  };
+
+  const commitSafetyAction = async (action: PendingSafetyAction, markAcknowledged: boolean) => {
+    const allergies = consultationPatient?.allergies || [];
+    const targetSet = new Set(action.targetIndices);
+    const finalMeds = action.candidateMeds.map((med, idx) => {
+      if (!markAcknowledged || !targetSet.has(idx)) return med;
+      return {
+        ...med,
+        safetyAcknowledgedKey: getSafetyFingerprint(med, allergies),
+      };
+    });
+
+    setPrescriptions(finalMeds);
+
+    if (action.mode === 'add_inhouse') {
+      setSelectedDrugId('');
+      setAllergyAlertOpen(false);
+      setPendingAllergicDrug(null);
+      setAllergyOverrideReason('');
+    } else if (action.mode === 'add_outside') {
+      setIsAddingOutsideMed(false);
+      setOutsideMedName('');
+      setOutsideMedGenericName('');
+      setOutsideMedStrength('');
+      setOutsideMedDose('1 tab');
+      setOutsideMedQty(10);
+    } else if (action.mode === 'edit_item') {
+      setEditingMedIndex(null);
+    }
+
+    if (action.completeAfterSave) {
+      await executeFinishConsultationFlow(finalMeds);
+      return;
+    }
+
+    if (consultationVisit) {
+      const ok = await updatePrescriptions(consultationVisit.id, finalMeds);
+      if (!ok) {
+        showToast('error', 'Failed to save prescription changes to server.');
+        return;
+      }
+    }
+
+    if (action.toastMessage) {
+      showToast('success', action.toastMessage);
+    }
+  };
+
+  const runSafetyCheckAndCommit = async (action: PendingSafetyAction): Promise<boolean> => {
+    const allergies = consultationPatient?.allergies || [];
+    const unackedIndices = action.targetIndices.filter((idx) => {
+      const med = action.candidateMeds[idx];
+      if (!med || !med.drugName?.trim()) return false;
+      return med.safetyAcknowledgedKey !== getSafetyFingerprint(med, allergies);
+    });
+
+    if (unackedIndices.length === 0) {
+      await commitSafetyAction(action, false);
+      return true;
+    }
+
+    setSafetyChecking(true);
+    try {
+      const medsToCheck = unackedIndices.map((idx) => action.candidateMeds[idx]);
+      const evalResult = await evaluateSafety(medsToCheck);
+
+      if (evalResult.warnings.length > 0) {
+        const remappedWarnings = evalResult.warnings.map((w) => ({
+          ...w,
+          medIndex:
+            w.medIndex !== undefined && unackedIndices[w.medIndex] !== undefined
+              ? unackedIndices[w.medIndex]
+              : unackedIndices[0],
+        }));
+
+        const drafts: Record<number, { dose: string; frequency: string }> = {};
+        unackedIndices.forEach((idx) => {
+          const m = action.candidateMeds[idx];
+          drafts[idx] = { dose: m.dose || '', frequency: m.frequency || '' };
+        });
+
+        setModalMedDrafts(drafts);
+        setPendingSafetyAction({ ...action, targetIndices: unackedIndices });
+        setSafetyEvaluation({
+          warnings: remappedWarnings,
+          summary: `${remappedWarnings.length} safety warning(s) found`,
+        });
+        setSafetyWarningOpen(true);
+        return false;
+      }
+
+      await commitSafetyAction(action, false);
+      return true;
+    } finally {
+      setSafetyChecking(false);
+    }
+  };
+
+  const handleAddInHouseDrug = async () => {
     if (!selectedDrugId) return;
     const drug = drugs.find((d) => d.id === selectedDrugId);
     if (!drug) return;
@@ -464,7 +719,7 @@ export const DoctorScreen: React.FC = () => {
       }
     }
 
-    // Add drug directly - include generic name for safety engine matching
+    // Add drug - evaluate safety before saving
     const displayName = drug.genericName ? `${drug.name} (${drug.genericName})` : drug.name;
     const newMed: PrescribedMedicine = {
       drugId: drug.id,
@@ -483,13 +738,15 @@ export const DoctorScreen: React.FC = () => {
     };
 
     const updated = [...prescriptions, newMed];
-    setPrescriptions(updated);
-    if (consultationVisit) updatePrescriptions(consultationVisit.id, updated);
-    setSelectedDrugId('');
-    showToast('success', `Added ${drug.name} to prescription.`);
+    await runSafetyCheckAndCommit({
+      mode: 'add_inhouse',
+      candidateMeds: updated,
+      targetIndices: [updated.length - 1],
+      toastMessage: `Added ${drug.name} to prescription.`,
+    });
   };
 
-  const handleConfirmAllergyOverride = () => {
+  const handleConfirmAllergyOverride = async () => {
     if (!allergyOverrideReason.trim()) {
       showToast('error', 'You MUST enter a clinical reason to override an allergy warning.', 'Reason Required');
       return;
@@ -516,15 +773,17 @@ export const DoctorScreen: React.FC = () => {
       allergyWarningReason: `ALLERGY WARNING (${matchingAllergy}) OVERRIDDEN: ${allergyOverrideReason.trim()}`,
     };
 
-    const updated = [...prescriptions, newMed];
-    setPrescriptions(updated);
-    if (consultationVisit) updatePrescriptions(consultationVisit.id, updated);
-
     setAllergyAlertOpen(false);
     setPendingAllergicDrug(null);
     setAllergyOverrideReason('');
-    setSelectedDrugId('');
-    showToast('warning', `Added ${drug.name} with documented clinical override reason.`);
+
+    const updated = [...prescriptions, newMed];
+    await runSafetyCheckAndCommit({
+      mode: 'add_inhouse',
+      candidateMeds: updated,
+      targetIndices: [updated.length - 1],
+      toastMessage: `Added ${drug.name} with documented clinical override reason.`,
+    });
   };
 
   const handleAddOutsideMedicine = async () => {
@@ -554,22 +813,12 @@ export const DoctorScreen: React.FC = () => {
     };
 
     const updated = [...prescriptions, newMed];
-    setPrescriptions(updated);
-    if (consultationVisit) await updatePrescriptions(consultationVisit.id, updated);
-
-    setIsAddingOutsideMed(false);
-    // Run safety evaluation
-    const evalResult = await evaluateSafety([newMed]);
-    if (evalResult.warnings.length > 0) {
-      setSafetyEvaluation(evalResult);
-      setSafetyWarningOpen(true);
-    }
-    setOutsideMedName('');
-    setOutsideMedGenericName('');
-    setOutsideMedStrength('');
-    setOutsideMedDose('1 tab');
-    setOutsideMedQty(10);
-    showToast('info', `Added outside medicine: ${newMed.drugName} (Purchase outside).`);
+    await runSafetyCheckAndCommit({
+      mode: 'add_outside',
+      candidateMeds: updated,
+      targetIndices: [updated.length - 1],
+      toastMessage: `Added outside medicine: ${newMed.drugName} (Purchase outside).`,
+    });
   };
 
   const handleStartEditMed = (idx: number, med: PrescribedMedicine) => {
@@ -591,26 +840,25 @@ export const DoctorScreen: React.FC = () => {
     }
     const updated = prescriptions.map((p, i) => {
       if (i !== idx) return p;
+      const nextDose = editingMedDose.trim();
+      const nextFreq = editingMedFreq.trim() || p.frequency;
+      const changed = nextDose !== p.dose || nextFreq !== p.frequency;
       return {
         ...p,
-        dose: editingMedDose.trim(),
-        frequency: editingMedFreq.trim() || p.frequency,
+        dose: nextDose,
+        frequency: nextFreq,
         duration: editingMedDuration.trim() || p.duration,
         qtyToDispense: Number(editingMedQty) || p.qtyToDispense || 10,
+        safetyAcknowledgedKey: changed ? undefined : p.safetyAcknowledgedKey,
       };
     });
-    setPrescriptions(updated);
-    setEditingMedIndex(null);
-    if (consultationVisit) {
-      await updatePrescriptions(consultationVisit.id, updated);
-      // Run safety evaluation after edit
-      const evalResult = await evaluateSafety([updated[idx]]);
-      if (evalResult.warnings.length > 0) {
-        setSafetyEvaluation(evalResult);
-        setSafetyWarningOpen(true);
-      }
-      showToast('success', `Updated dose for ${updated[idx].drugName} to "${updated[idx].dose}". Pharmacy queue updated live.`, 'Dose Updated');
-    }
+
+    await runSafetyCheckAndCommit({
+      mode: 'edit_item',
+      candidateMeds: updated,
+      targetIndices: [idx],
+      toastMessage: `Updated dose for ${updated[idx].drugName} to "${updated[idx].dose}". Pharmacy queue updated live.`,
+    });
   };
 
   const handleSaveAllPrescriptions = async () => {
@@ -618,91 +866,121 @@ export const DoctorScreen: React.FC = () => {
       showToast('warning', 'No active patient in consultation.');
       return;
     }
-    const ok = await updatePrescriptions(consultationVisit.id, prescriptions);
-    if (ok) {
-      showToast('success', `Saved ${prescriptions.length} medicine(s) to server. Pharmacy queue updated live.`, 'Prescription Saved');
+    await runSafetyCheckAndCommit({
+      mode: 'save_all',
+      candidateMeds: prescriptions,
+      targetIndices: prescriptions.map((_, i) => i),
+      toastMessage: `Saved ${prescriptions.length} medicine(s) to server. Pharmacy queue updated live.`,
+    });
+  };
+
+  const handleApplyModalDoseFix = async () => {
+    if (!pendingSafetyAction) return;
+    const allergies = consultationPatient?.allergies || [];
+    const updatedMeds = pendingSafetyAction.candidateMeds.map((med, idx) => {
+      const draft = modalMedDrafts[idx];
+      if (!draft) return med;
+      const nextDose = draft.dose.trim() || med.dose;
+      const nextFreq = draft.frequency.trim() || med.frequency;
+      const changed = nextDose !== med.dose || nextFreq !== med.frequency;
+      return {
+        ...med,
+        dose: nextDose,
+        frequency: nextFreq,
+        safetyAcknowledgedKey: changed ? undefined : med.safetyAcknowledgedKey,
+      };
+    });
+
+    const nextAction: PendingSafetyAction = {
+      ...pendingSafetyAction,
+      candidateMeds: updatedMeds,
+      toastMessage: 'Applied corrected dose and saved prescription safely.',
+    };
+
+    setSafetyChecking(true);
+    try {
+      const medsToCheck = nextAction.targetIndices.map((idx) => updatedMeds[idx]);
+      const evalResult = await evaluateSafety(medsToCheck);
+      if (evalResult.warnings.length > 0) {
+        const remappedWarnings = evalResult.warnings.map((w) => ({
+          ...w,
+          medIndex:
+            w.medIndex !== undefined && nextAction.targetIndices[w.medIndex] !== undefined
+              ? nextAction.targetIndices[w.medIndex]
+              : nextAction.targetIndices[0],
+        }));
+        setPendingSafetyAction(nextAction);
+        setSafetyEvaluation({
+          warnings: remappedWarnings,
+          summary: `${remappedWarnings.length} safety warning(s) remain`,
+        });
+        showToast('warning', 'Updated dose still has safety warnings. Review or click Proceed if clinically intended.');
+        return;
+      }
+
+      setSafetyWarningOpen(false);
+      setSafetyEvaluation(null);
+      setPendingSafetyAction(null);
+      await commitSafetyAction(nextAction, false);
+    } finally {
+      setSafetyChecking(false);
     }
+  };
+
+  const handleCloseSafetyModal = () => {
+    setSafetyWarningOpen(false);
+    setSafetyEvaluation(null);
+    setPendingSafetyAction(null);
   };
 
   const handleSafetyOverride = async () => {
-    if (!consultationPatient || !consultationPatient.mrn) {
-      showToast('error', 'Cannot log audit: patient MRN unavailable.');
-      setSafetyWarningOpen(false);
-      setSafetyEvaluation(null);
+    const action = pendingSafetyAction;
+    if (!action) {
+      handleCloseSafetyModal();
       return;
     }
 
-    // Collect medicine info for audit log
-    const medicineDetails = prescriptions
-      .map((m) => {
-        const base = `${m.drugName} ${m.strength} ${m.dose} ${m.frequency} ${m.duration}`;
-        return `${base} · ${m.isOutsideMedicine ? 'Outside medicine' : 'Clinic pharmacy'}`;
-      })
-      .join('; ');
+    const flaggedMeds = action.targetIndices
+      .map((i) => action.candidateMeds[i])
+      .filter(Boolean);
 
-    const beforeValue = JSON.stringify(prescriptions.map(m => ({
-      drugName: m.drugName,
-      dose: m.dose,
-      isOutsideMedicine: m.isOutsideMedicine
-    })));
+    if (consultationPatient?.mrn && flaggedMeds.length > 0) {
+      const medicineDetails = flaggedMeds
+        .map(
+          (m) =>
+            `${m.drugName} ${m.strength} ${m.dose} ${m.frequency} ${m.duration} · ${m.isOutsideMedicine ? 'Outside medicine' : 'Clinic pharmacy'}`
+        )
+        .join('; ');
+      const warningMessages = (safetyEvaluation?.warnings || []).map((w) => w.message).join(' | ');
 
-    // Log the safety override audit entry
-    const auditPayload = {
-      action: 'SAFETY_OVERRIDE',
-      targetEntity: 'PRESCRIPTION',
-      details: `Doctor overrode safety warnings for medicine(s): ${medicineDetails}. Patient: ${consultationPatient.mrn}`,
-      patientMrn: consultationPatient?.mrn,
-      beforeValue,
-      afterValue: JSON.stringify(prescriptions.map(m => ({
-        drugName: m.drugName,
-        dose: m.dose,
-        isOutsideMedicine: m.isOutsideMedicine
-      })))
-    };
-
-    await fetch('/api/audit-logs', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-clinic-role': 'DOCTOR',
-        'x-clinic-user': userName || 'Doctor',
-        'x-clinic-user-id': `DOCTOR:${(userName || 'Doctor').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
-      },
-      body: JSON.stringify(auditPayload)
-    }).then((res) => {
-      if (!res.ok) {
-        return res.json().then((err) => { throw new Error(err.error || 'Failed to record audit log'); });
-      }
-      return res.json();
-    });
-
-    setSafetyWarningOpen(false);
-    setSafetyEvaluation(null);
-    showToast('success', 'Safety override applied. Audit log recorded.', 'Override Applied');
-  };
-
-  const evaluateSafety = async (medicines: PrescribedMedicine[]): Promise<SafetyEvaluationResult> => {
-    const warnings: SafetyWarning[] = [];
-
-    for (const prescribed of medicines) {
-      // Skip if no drug name
-      if (!prescribed.drugName) continue;
-
-      // Check for allergy warning ignored
-      if (prescribed.allergyWarningIgnored === true && prescribed.allergyWarningReason) {
-        warnings.push({
-          type: 'allergy_warning_ignored',
-          severity: 'important',
-          message: `Allergy warning for ${prescribed.drugName} was ignored: ${prescribed.allergyWarningReason}`,
-          details: 'Doctor acknowledged allergy warning but proceeded with prescription.',
+      try {
+        await fetch('/api/audit-logs', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-clinic-role': 'DOCTOR',
+            'x-clinic-user': userName || 'Doctor',
+            'x-clinic-user-id': `DOCTOR:${(userName || 'Doctor').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+          },
+          body: JSON.stringify({
+            action: 'SAFETY_OVERRIDE',
+            targetEntity: 'PRESCRIPTION',
+            details: `Doctor acknowledged & proceeded past safety warning(s) [${warningMessages}] for: ${medicineDetails}. Patient: ${consultationPatient.mrn}`,
+            patientMrn: consultationPatient.mrn,
+            beforeValue: prescriptions.map((m) => ({ drugName: m.drugName, dose: m.dose, frequency: m.frequency })),
+            afterValue: flaggedMeds.map((m) => ({ drugName: m.drugName, dose: m.dose, frequency: m.frequency })),
+          }),
         });
+      } catch (err) {
+        console.error('Failed to log safety override:', err);
       }
     }
 
-    return {
-      warnings,
-      summary: warnings.length > 0 ? `${warnings.length} safety warning(s) found` : 'No safety warnings',
-    };
+    setSafetyWarningOpen(false);
+    setSafetyEvaluation(null);
+    setPendingSafetyAction(null);
+
+    await commitSafetyAction(action, true);
   };
 
   const handleRemovePrescription = (idx: number) => {
@@ -791,49 +1069,12 @@ export const DoctorScreen: React.FC = () => {
   const handleCompleteConsultation = async () => {
     if (!consultationVisit) return;
 
-    if (!caseSheet.diagnosis.trim()) {
-      showConfirm({
-        title: 'Diagnosis is Blank',
-        message: 'You have not entered a diagnosis yet. Would you like to finish the consultation anyway?',
-        confirmLabel: 'Finish Anyway',
-        onConfirm: async () => {
-          const saved = await Promise.all([
-            saveCaseSheet(consultationVisit.id, caseSheet),
-            updatePrescriptions(consultationVisit.id, prescriptions),
-            updateProcedureOrders(consultationVisit.id, procedureOrders),
-            updateLabOrders(consultationVisit.id, labOrders),
-          ]);
-          if (!saved.every(Boolean)) {
-            showToast('error', 'Consultation was not finished because one or more clinical updates failed to save. Please retry.');
-            return;
-          }
-          // Sync past history to patient record
-          if (consultationPatient) {
-            await updatePatientPastHistory(consultationPatient.id, caseSheet.pastHistory);
-          }
-          const finished = await finishConsultation(consultationVisit.id);
-          if (finished) setIsCaseSheetOpen(false);
-        },
-      });
-      return;
-    }
-
-    const saved = await Promise.all([
-      saveCaseSheet(consultationVisit.id, caseSheet),
-      updatePrescriptions(consultationVisit.id, prescriptions),
-      updateProcedureOrders(consultationVisit.id, procedureOrders),
-      updateLabOrders(consultationVisit.id, labOrders),
-    ]);
-    if (!saved.every(Boolean)) {
-      showToast('error', 'Consultation was not finished because one or more clinical updates failed to save. Please retry.');
-      return;
-    }
-    // Sync past history to patient record
-    if (consultationPatient) {
-      await updatePatientPastHistory(consultationPatient.id, caseSheet.pastHistory);
-    }
-    const finished = await finishConsultation(consultationVisit.id);
-    if (finished) setIsCaseSheetOpen(false);
+    await runSafetyCheckAndCommit({
+      mode: 'complete_consultation',
+      candidateMeds: prescriptions,
+      targetIndices: prescriptions.map((_, i) => i),
+      completeAfterSave: true,
+    });
   };
 
   const handleCopyPreviousVisit = async (previousVisit: TokenVisit) => {
@@ -965,12 +1206,23 @@ export const DoctorScreen: React.FC = () => {
           {/* Call Next Button */}
           <button
             onClick={handleCallNext}
-            disabled={myQueue.length === 0}
+            disabled={myQueue.length === 0 || Boolean(activeVisit)}
             className="w-full py-3.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white font-bold text-sm rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
           >
             <PhoneCall className="w-4 h-4" />
             <span>Call Next Token</span>
           </button>
+
+          {activeVisit && (
+            <button
+              type="button"
+              onClick={handleResumeActiveConsultation}
+              className="w-full p-3 rounded-lg border border-amber-300 bg-amber-50 text-left hover:bg-amber-100 transition-colors cursor-pointer"
+            >
+              <span className="block text-xs font-bold text-amber-900">Active consultation · {activeVisit.tokenNumber}</span>
+              <span className="block text-[11px] text-amber-800">Resume this patient before calling another token.</span>
+            </button>
+          )}
 
           {/* Queue List */}
           <div className="space-y-2 pt-1 max-h-[720px] overflow-y-auto pr-1">
@@ -986,15 +1238,18 @@ export const DoctorScreen: React.FC = () => {
                   <button
                     type="button"
                     key={v.id}
+                    disabled={Boolean(activeVisit)}
                     onClick={async () => {
+                      if (activeVisit) return;
                       const called = await callNextToken(currentDoctorId, v.id);
                       if (called) {
+                        setSelectedSeenVisitId(null);
                         setIsSearchCaseSheetView(false);
                         setIsCaseSheetOpen(true);
                       }
                     }}
-                    className="w-full p-3 rounded-lg border border-slate-200 bg-slate-50 hover:border-teal-400 hover:bg-teal-50 transition-all flex items-center justify-between text-left cursor-pointer"
-                    title="Call this patient and open the case sheet"
+                    className="w-full p-3 rounded-lg border border-slate-200 bg-slate-50 hover:border-teal-400 hover:bg-teal-50 disabled:opacity-50 disabled:cursor-not-allowed transition-all flex items-center justify-between text-left cursor-pointer"
+                    title={activeVisit ? 'Resume or return the active consultation first' : 'Call this patient and open the case sheet'}
                   >
                     <div className="flex items-center gap-3">
                       <span className="text-xs font-mono font-bold text-slate-400 w-4">
@@ -1093,11 +1348,7 @@ export const DoctorScreen: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsCaseSheetOpen(false);
-                      setSelectedSeenVisitId(null);
-                      setIsSearchCaseSheetView(false);
-                    }}
+                    onClick={handleBackToQueue}
                     className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
                   >
                     Back to Queue
@@ -1575,6 +1826,15 @@ export const DoctorScreen: React.FC = () => {
                   </div>
                 </div>
 
+                {consultationPatient && consultationPatient.age <= 14 && !getParsedVitalsWeightKg() && (
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>
+                      Weight not entered in Vitals for pediatric patient ({consultationPatient.age}y). Safety checks use an age-estimated weight until vitals weight is entered.
+                    </span>
+                  </div>
+                )}
+
                 {/* Drug Catalogue Picker */}
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
                   <div className="flex items-center justify-between">
@@ -1731,6 +1991,16 @@ export const DoctorScreen: React.FC = () => {
                           placeholder="e.g. 1 tab"
                           value={outsideMedDose}
                           onChange={(e) => setOutsideMedDose(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
+                        />
+                      </div>
+                      <div className="sm:col-span-1">
+                        <label className="text-[10px] text-slate-500 font-bold block mb-0.5">Frequency</label>
+                        <input
+                          type="text"
+                          placeholder="e.g. TDS"
+                          value={outsideMedFreq}
+                          onChange={(e) => setOutsideMedFreq(e.target.value)}
                           className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded"
                         />
                       </div>
@@ -2355,70 +2625,163 @@ export const DoctorScreen: React.FC = () => {
         />
       )}
 
-      {/* SAFETY WARNING MODAL - Show warnings when adding/editing medicines */}
+      {/* SAFETY WARNING MODAL - Shows overdose, age & allergy contraindications once per decision */}
       {safetyWarningOpen && safetyEvaluation && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-xl p-4 overflow-y-auto">
-          <div className="bg-slate-950 rounded-2xl shadow-2xl max-w-lg w-full border border-slate-700 overflow-hidden animate-in fade-in zoom-in-95">
-            <div className="p-5 border-b border-slate-600 bg-slate-900 text-white flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-bold text-slate-200">
-                  Safety Warning
-                </h3>
-                <p className="text-xs text-slate-300">
-                  This medication has safety warnings. Continue anyway?
-                </p>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-xl w-full border border-rose-200 overflow-hidden">
+            <div className="px-5 py-4 border-b border-rose-200 bg-rose-50 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-rose-950">
+                    Prescription Safety Warning
+                  </h3>
+                  <p className="text-xs text-rose-700">
+                    {consultationPatient
+                      ? `${consultationPatient.name} · ${consultationPatient.age} yrs${getParsedVitalsWeightKg() ? ` · ${getParsedVitalsWeightKg()} kg` : ''}${consultationPatient.allergies.length > 0 ? ` · Allergies: ${consultationPatient.allergies.join(', ')}` : ''}`
+                      : 'Review dosing and contraindications before proceeding.'}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setSafetyWarningOpen(false);
-                  setSafetyEvaluation(null);
-                }}
-                className="text-slate-400 hover:text-slate-300 cursor-pointer"
+                onClick={handleCloseSafetyModal}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-rose-100 cursor-pointer transition-colors"
+                aria-label="Close safety warning"
               >
-                ✕
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-6 space-y-4 text-slate-300">
-              <div className="grid grid-cols-2 gap-3 mb-4">
-                {safetyEvaluation.warnings.map((w, i) => (
-                  <div
-                    key={i}
-                    className={`p-3 rounded border ${w.severity === 'important' ? 'border-red-500' : 'border-amber-500'} ${w.severity === 'important' ? 'bg-red-50' : 'bg-amber-50'} text-[10px] font-bold ${w.severity === 'important' ? 'text-red-800' : 'text-amber-800'}`}
-                  >
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mr-2" />
-                    <span className="font-semibold">{w.type.replace(/_/g, ' ')}</span>
-                    {w.details && (
-                      <div className="mt-1 text-[10px]">
-                        {w.details}
+            <div className="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+              <div className="space-y-3">
+                {safetyEvaluation.warnings.map((w, i) => {
+                  const isContra = w.type === 'contraindicated_allergy' || w.type === 'age_contraindication';
+                  const isLow = w.type === 'dose_too_low';
+                  const cardStyle = isLow
+                    ? 'border-amber-300 bg-amber-50 text-amber-900'
+                    : 'border-rose-300 bg-rose-50 text-rose-900';
+
+                  return (
+                    <div key={i} className={`p-3.5 rounded-xl border ${cardStyle} space-y-1.5`}>
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className={`w-4 h-4 shrink-0 mt-0.5 ${isLow ? 'text-amber-600' : 'text-rose-600'}`} />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[10px] font-extrabold uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/80 border border-current/20">
+                              {isContra ? w.type.replace(/_/g, ' ') : w.type.replace(/_/g, ' ')}
+                            </span>
+                            {w.drugName && (
+                              <span className="text-xs font-bold">{w.drugName}</span>
+                            )}
+                          </div>
+                          <p className="text-xs font-bold mt-1">{w.message}</p>
+                          {w.details && (
+                            <p className="text-[11px] opacity-90 mt-0.5">{w.details}</p>
+                          )}
+                          {w.recommendedRange && (
+                            <div className="mt-2 px-2.5 py-1.5 rounded-lg bg-white border border-teal-200 text-teal-900 text-[11px] font-semibold">
+                              Safe Range Helper: {w.recommendedRange.guidanceText}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Inline Dose / Frequency Correction */}
+              {pendingSafetyAction && Object.keys(modalMedDrafts).length > 0 && (
+                <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold text-slate-800 uppercase">
+                      Quick Dose Correction (Optional)
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      Adjust dose/frequency to re-check live
+                    </span>
                   </div>
-                ))}
-              </div>
+                  <div className="space-y-2">
+                    {Array.from(
+                      new Set(
+                        safetyEvaluation.warnings
+                          .map((w) => w.medIndex)
+                          .filter((idx): idx is number => idx !== undefined && Boolean(pendingSafetyAction.candidateMeds[idx]))
+                      )
+                    ).map((medIdx) => {
+                      const med = pendingSafetyAction.candidateMeds[medIdx];
+                      const draft = modalMedDrafts[medIdx] || { dose: med.dose, frequency: med.frequency };
+                      return (
+                        <div key={medIdx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-lg border border-slate-200">
+                          <div className="sm:col-span-5 text-xs font-bold text-slate-800 truncate" title={med.drugName}>
+                            {med.drugName}
+                            <span className="block text-[10px] font-normal text-slate-500">{med.strength}</span>
+                          </div>
+                          <div className="sm:col-span-3">
+                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Dose</label>
+                            <input
+                              type="text"
+                              value={draft.dose}
+                              onChange={(e) =>
+                                setModalMedDrafts((prev) => ({
+                                  ...prev,
+                                  [medIdx]: { ...draft, dose: e.target.value },
+                                }))
+                              }
+                              className="w-full px-2 py-1 text-xs border border-slate-300 rounded font-bold text-slate-900 focus:border-teal-500 focus:outline-hidden"
+                              placeholder="e.g. 250 mg"
+                            />
+                          </div>
+                          <div className="sm:col-span-4">
+                            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">Frequency</label>
+                            <input
+                              type="text"
+                              value={draft.frequency}
+                              onChange={(e) =>
+                                setModalMedDrafts((prev) => ({
+                                  ...prev,
+                                  [medIdx]: { ...draft, frequency: e.target.value },
+                                }))
+                              }
+                              className="w-full px-2 py-1 text-xs border border-slate-300 rounded text-slate-800 focus:border-teal-500 focus:outline-hidden"
+                              placeholder="e.g. TDS"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleApplyModalDoseFix}
+                      disabled={safetyChecking}
+                      className="px-3 py-1.5 text-xs font-bold text-teal-800 bg-teal-100 hover:bg-teal-200 border border-teal-300 rounded-lg cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      {safetyChecking ? 'Checking...' : 'Apply Corrected Dose & Re-check'}
+                    </button>
+                  </div>
+                </div>
+              )}
 
-              <div className="text-sm mb-4">
-                <strong>Summary:</strong> {safetyEvaluation.summary}
-              </div>
-
-              <div className="flex justify-end gap-3 pt-4 border-t border-slate-700">
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSafetyWarningOpen(false);
-                    setSafetyEvaluation(null);
-                  }}
-                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-800 rounded-lg cursor-pointer flex items-center gap-1.5 shadow-xs"
+                  onClick={handleCloseSafetyModal}
+                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg cursor-pointer transition-colors"
                 >
-                  Cancel
+                  Close
                 </button>
                 <button
                   type="button"
                   onClick={handleSafetyOverride}
-                  className="px-4 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg shadow-xs flex items-center gap-1.5 transition-colors"
+                  disabled={safetyChecking}
+                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-lg shadow-xs cursor-pointer transition-colors disabled:opacity-50"
                 >
-                  Save Anyway
+                  Proceed
                 </button>
               </div>
             </div>

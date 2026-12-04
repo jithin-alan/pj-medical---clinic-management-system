@@ -62,13 +62,28 @@ export const NurseScreen: React.FC = () => {
   const activePatient = activeVisit ? patientMap.get(activeVisit.patientId) : undefined;
   const activeDoctor = activeVisit ? doctorMap.get(activeVisit.doctorId) : undefined;
 
-  // Find the procedure bill for the active visit
-  const procedureBill = useMemo(() => {
+  // Find the paid bill for the active visit or specific procedure order (supports Reception and Pharmacy bills)
+  const findBillForProcedure = (proc?: PrescribedProcedure) => {
     if (!activeVisit) return null;
-    return bills.find(
-      (b) => b.type === 'procedure' && (b.visitId === activeVisit.id || b.invoiceNo === activeVisit.procedureBillId)
+    const validBills = bills.filter(
+      (b) => !['voided', 'cancelled'].includes(b.status) && (b.type === 'procedure' || b.type === 'pharmacy')
     );
-  }, [bills, activeVisit]);
+    if (proc?.billInvoiceNo) {
+      const exact = validBills.find((b) => b.invoiceNo === proc.billInvoiceNo);
+      if (exact) return exact;
+    }
+    if (proc) {
+      const matched = validBills.find(
+        (b) => (b.visitId === activeVisit.id || b.invoiceNo === activeVisit.procedureBillId) && Boolean(findProcedureBillItem(b.items, proc.name))
+      );
+      if (matched) return matched;
+    }
+    return validBills.find(
+      (b) => b.visitId === activeVisit.id || b.invoiceNo === activeVisit.procedureBillId
+    ) || null;
+  };
+
+  const procedureBill = useMemo(() => findBillForProcedure(), [bills, activeVisit]);
 
   // Handle Mark Given
   const handleGiveProcedure = async (proc: PrescribedProcedure) => {
@@ -84,15 +99,15 @@ export const NurseScreen: React.FC = () => {
     }
 
     if (!isBilled) {
-      showToast('error', `Cannot administer "${proc.name}": Item status is UNBILLED. Reception billing is required before administration.`, 'Billing Required');
+      showToast('error', `Cannot administer "${proc.name}": Item status is UNBILLED. Billing at Reception or Pharmacy is required before administration.`, 'Billing Required');
       return;
     }
 
-    // Check mismatch
-    if (procedureBill) {
-      const billedItem = findProcedureBillItem(procedureBill.items, proc.name);
+    const matchingBill = findBillForProcedure(proc);
+    if (matchingBill) {
+      const billedItem = findProcedureBillItem(matchingBill.items, proc.name);
       if (!billedItem) {
-        showToast('error', `Invoice mismatch: "${proc.name}" does not appear on Reception Invoice #${procedureBill.invoiceNo}!`, 'Order Mismatch');
+        showToast('error', `Invoice mismatch: "${proc.name}" does not appear on Invoice #${matchingBill.invoiceNo}!`, 'Order Mismatch');
         return;
       }
       if (billedItem.qty < proc.qty) {
@@ -344,7 +359,7 @@ export const NurseScreen: React.FC = () => {
                         Doctor's Procedure Orders ({activeVisit.procedureOrders.length})
                       </h4>
                       <p className="text-xs text-slate-500">
-                        Each card represents one prescribed order item. Unbilled items must be paid at reception before administering.
+                        Each card represents one prescribed order item. Unbilled items must be paid at Reception or Pharmacy before administering.
                       </p>
                     </div>
                     {procedureBill && (
@@ -365,9 +380,10 @@ export const NurseScreen: React.FC = () => {
                         const isNotGiven = !isGiven && proc.nurseNote?.includes('NOT GIVEN');
                         const isBilled = proc.status === 'BILLED' || (!isGiven && proc.billed);
 
-                        // Check mismatch against procedure bill
-                        const billedItem = procedureBill ? findProcedureBillItem(procedureBill.items, proc.name) : undefined;
-                        const hasItemMismatch = isBilled && procedureBill && !billedItem;
+                        // Check mismatch against whichever bill settled this procedure
+                        const matchingProcBill = findBillForProcedure(proc);
+                        const billedItem = matchingProcBill ? findProcedureBillItem(matchingProcBill.items, proc.name) : undefined;
+                        const hasItemMismatch = isBilled && matchingProcBill && !billedItem;
                         const hasQtyMismatch = isBilled && billedItem && billedItem.qty < proc.qty;
 
                         return (

@@ -21,7 +21,7 @@ export default defineConfig(() => {
           scope: '/',
           display: 'standalone',
           background_color: '#f8fafc',
-          theme_color: '#0d9488',
+          theme_color: '#004588',
           icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
         },
         workbox: {
@@ -37,7 +37,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

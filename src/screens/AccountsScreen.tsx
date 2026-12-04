@@ -23,6 +23,7 @@ export const AccountsScreen: React.FC = () => {
     shifts,
     doctors,
     visits,
+    settings,
     currentUser,
     openShift,
     closeShift,
@@ -72,20 +73,25 @@ export const AccountsScreen: React.FC = () => {
   const shiftDateKeys = Object.keys(shiftsByDate).sort((a, b) => b.localeCompare(a));
 
   // STRICT REQUIREMENT: Reception total and Pharmacy total are shown SEPARATELY, NEVER combined as one!
-  const receptionBills = paidBills.filter((b) => b.type === 'consultation' || b.type === 'procedure');
+  const receptionBills = paidBills.filter((b) => b.type === 'consultation' || b.type === 'procedure' || b.type === 'lab');
   const pharmacyBills = paidBills.filter((b) => b.type === 'pharmacy');
 
-  // Reception Breakdown
+  // Reception Breakdown (Healthcare services: GST-Exempt)
   const recCash = receptionBills.filter((b) => b.paymentMethod === 'cash').reduce((sum, b) => sum + b.total, 0);
   const recUpi = receptionBills.filter((b) => b.paymentMethod === 'upi').reduce((sum, b) => sum + b.total, 0);
   const recCard = receptionBills.filter((b) => b.paymentMethod === 'card').reduce((sum, b) => sum + b.total, 0);
   const recTotal = recCash + recUpi + recCard;
 
-  // Pharmacy Breakdown
+  // Pharmacy Breakdown (5% GST Inclusive Medicines + optional 0% Exempt OP Procedures)
   const phmCash = pharmacyBills.filter((b) => b.paymentMethod === 'cash').reduce((sum, b) => sum + b.total, 0);
   const phmUpi = pharmacyBills.filter((b) => b.paymentMethod === 'upi').reduce((sum, b) => sum + b.total, 0);
   const phmCard = pharmacyBills.filter((b) => b.paymentMethod === 'card').reduce((sum, b) => sum + b.total, 0);
   const phmTotal = phmCash + phmUpi + phmCard;
+  const phmExempt = pharmacyBills.reduce((sum, b) => sum + (b.exemptAmount || 0), 0);
+  const phmTaxable = pharmacyBills.reduce((sum, b) => sum + (b.taxableAmount ?? (b.isGstExempt ? 0 : Math.max(0, b.total - (b.exemptAmount || 0) - (b.tax || 0)))), 0);
+  const phmCgst = pharmacyBills.reduce((sum, b) => sum + (b.cgstAmount ?? (b.tax || 0) / 2), 0);
+  const phmSgst = pharmacyBills.reduce((sum, b) => sum + (b.sgstAmount ?? (b.tax || 0) / 2), 0);
+  const phmGstTotal = pharmacyBills.reduce((sum, b) => sum + (b.tax || 0), 0);
 
   // Doctor Daily Breakdown
   const doctorMetrics = doctors.map((doc) => {
@@ -166,20 +172,41 @@ export const AccountsScreen: React.FC = () => {
 
   const exportCsv = () => {
     const rows = [
-      ['INVOICE NO', 'TYPE', 'DATE', 'PATIENT MRN', 'PATIENT NAME', 'PAYMENT METHOD', 'UPI REF', 'SHIFT', 'CASHIER', 'STATUS', 'TOTAL (INR)'],
-      ...bills.map((b) => [
-        b.invoiceNo,
-        b.type.toUpperCase(),
-        new Date(b.timestamp).toISOString(),
-        b.patientMrn,
-        `"${b.patientName}"`,
-        b.paymentMethod.toUpperCase(),
-        b.upiRef || '',
-        b.shift,
-        `"${b.cashierName}"`,
-        b.status.toUpperCase(),
-        b.total.toFixed(2),
-      ]),
+      ['INVOICE NO', 'TYPE', 'DATE', 'PATIENT MRN', 'PATIENT NAME', 'PAYMENT METHOD', 'UPI REF', 'SHIFT', 'CASHIER', 'STATUS', 'GST STATUS', 'TAXABLE (INR)', 'EXEMPT SERVICES (INR)', 'CGST (INR)', 'SGST (INR)', 'GST TOTAL (INR)', 'TOTAL (INR)'],
+      ...bills.map((b) => {
+        const isFullyExempt = b.type !== 'pharmacy' || b.isGstExempt === true;
+        const exemptSvc = b.type !== 'pharmacy' ? b.total : (b.exemptAmount ?? (b.isGstExempt ? b.total : 0));
+        const taxable = isFullyExempt ? (b.type !== 'pharmacy' ? b.total : 0) : (b.taxableAmount ?? Math.max(0, b.total - exemptSvc - (b.tax || 0)));
+        const gstTotal = isFullyExempt ? 0 : (b.tax || 0);
+        const cgst = isFullyExempt ? 0 : (b.cgstAmount ?? gstTotal / 2);
+        const sgst = isFullyExempt ? 0 : (b.sgstAmount ?? gstTotal / 2);
+        const gstStatus = b.type !== 'pharmacy'
+          ? 'EXEMPT'
+          : b.isGstExempt
+            ? 'EXEMPT (SAC 9993)'
+            : exemptSvc > 0
+              ? 'GST 5% INCL + EXEMPT'
+              : 'GST 5% INCL';
+        return [
+          b.invoiceNo,
+          b.type.toUpperCase(),
+          new Date(b.timestamp).toISOString(),
+          b.patientMrn,
+          `"${b.patientName}"`,
+          b.paymentMethod.toUpperCase(),
+          b.upiRef || '',
+          b.shift,
+          `"${b.cashierName}"`,
+          b.status.toUpperCase(),
+          gstStatus,
+          taxable.toFixed(2),
+          exemptSvc.toFixed(2),
+          cgst.toFixed(2),
+          sgst.toFixed(2),
+          gstTotal.toFixed(2),
+          b.total.toFixed(2),
+        ];
+      }),
     ];
 
     const csvContent = 'data:text/csv;charset=utf-8,' + rows.map((e) => e.join(',')).join('\n');
@@ -277,11 +304,11 @@ export const AccountsScreen: React.FC = () => {
       </div>
 
       {/* GST Note Banner */}
-      <div className="p-3 bg-slate-100 border border-slate-200 rounded-xl text-xs text-slate-600 flex items-center justify-between">
+      <div className="p-3 bg-slate-100 border border-slate-200 rounded-xl text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium">
-          Tax Compliance Note: <strong>GST configuration pending - confirm with accountant.</strong> Healthcare outpatient consultations and basic clinical procedures are typically exempt under GST notification.
+          Tax Policy: <strong>{settings.gstNote}</strong>
         </span>
-        <span className="text-[11px] font-mono text-slate-500">Kerala Outpatient Prototype</span>
+        <span className="text-[11px] font-mono text-slate-500">GSTIN: {settings.pharmacyGstin || 'Placeholder'}</span>
       </div>
 
       {/* TAB 1: END OF DAY TOTALS (Strict requirement: Reception and Pharmacy separate, never combined!) */}
@@ -379,7 +406,7 @@ export const AccountsScreen: React.FC = () => {
                     PHARMACY TOTAL
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Dispensed Medicine Invoices Only
+                    Dispensed Medicines (5% GST){phmExempt > 0 ? ' + OP Procedures (0% Exempt)' : ''}
                   </p>
                 </div>
                 <div className="text-right">
@@ -412,6 +439,17 @@ export const AccountsScreen: React.FC = () => {
                     ₹{phmCard.toLocaleString('en-IN')}
                   </span>
                 </div>
+              </div>
+
+              {/* Pharmacy GST Breakdown */}
+              <div className={`grid ${phmExempt > 0 ? 'grid-cols-5' : 'grid-cols-4'} gap-2 p-2.5 bg-indigo-50/70 rounded-lg border border-indigo-200 text-center text-[11px]`}>
+                <div><span className="text-[9px] uppercase font-bold text-indigo-700 block">Taxable</span><span className="font-mono font-bold text-slate-900">₹{phmTaxable.toFixed(2)}</span></div>
+                {phmExempt > 0 && (
+                  <div><span className="text-[9px] uppercase font-bold text-emerald-700 block">Exempt 0%</span><span className="font-mono font-bold text-slate-900">₹{phmExempt.toFixed(2)}</span></div>
+                )}
+                <div><span className="text-[9px] uppercase font-bold text-indigo-700 block">CGST 2.5%</span><span className="font-mono font-bold text-slate-900">₹{phmCgst.toFixed(2)}</span></div>
+                <div><span className="text-[9px] uppercase font-bold text-indigo-700 block">SGST 2.5%</span><span className="font-mono font-bold text-slate-900">₹{phmSgst.toFixed(2)}</span></div>
+                <div><span className="text-[9px] uppercase font-bold text-indigo-700 block">Total GST</span><span className="font-mono font-bold text-indigo-900">₹{phmGstTotal.toFixed(2)}</span></div>
               </div>
 
               {/* Pharmacy Shift Breakdown */}

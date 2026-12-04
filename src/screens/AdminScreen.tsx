@@ -48,10 +48,21 @@ export const AdminScreen: React.FC = () => {
   const [address, setAddress] = useState(settings.address);
   const [phone, setPhone] = useState(settings.phone);
   const [regNumber, setRegNumber] = useState(settings.regNumber);
+  const [pharmacyGstin, setPharmacyGstin] = useState(settings.pharmacyGstin || '32AAACP0000A1Z5 [Placeholder]');
+  const [drugLicenseNo, setDrugLicenseNo] = useState(settings.drugLicenseNo || 'RLF20KL2026000000 [Placeholder]');
   const [gstNote, setGstNote] = useState(settings.gstNote);
   const [staffForm, setStaffForm] = useState({ id: '', name: '', email: '', phone: '', role: 'receptionist' as Role, modules: ['receptionist'] as Role[], shift: 'Shift A' as ShiftType, active: true });
   const [doctorSchedules, setDoctorSchedules] = useState<Record<string, Partial<Doctor>>>({});
   const [discountForm, setDiscountForm] = useState({ patientId: '', type: 'percentage' as 'percentage' | 'fixed', value: '', reason: '' });
+  useEffect(() => {
+    setClinicName(settings.clinicName);
+    setAddress(settings.address);
+    setPhone(settings.phone);
+    setRegNumber(settings.regNumber);
+    setPharmacyGstin(settings.pharmacyGstin || '32AAACP0000A1Z5 [Placeholder]');
+    setDrugLicenseNo(settings.drugLicenseNo || 'RLF20KL2026000000 [Placeholder]');
+    setGstNote(settings.gstNote);
+  }, [settings]);
   useEffect(() => {
     setDoctorSchedules(Object.fromEntries(doctors.map((doctor) => [doctor.id, { shift: doctor.shift || 'Shift A', startTime: doctor.startTime || '08:00', endTime: doctor.endTime || '14:00', roomId: doctor.roomId, workingDays: doctor.workingDays || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] }])));
   }, [doctors]);
@@ -111,6 +122,8 @@ export const AdminScreen: React.FC = () => {
       address,
       phone,
       regNumber,
+      pharmacyGstin,
+      drugLicenseNo,
       gstNote,
     });
     if (success) {
@@ -365,9 +378,39 @@ export const AdminScreen: React.FC = () => {
               </div>
             </div>
 
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Pharmacy GSTIN (Displayed on Pharmacy Bills) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={pharmacyGstin}
+                  onChange={(e) => setPharmacyGstin(e.target.value)}
+                  placeholder="32AAACP0000A1Z5 [Placeholder]"
+                  className="w-full p-2.5 border border-slate-300 rounded-lg font-mono text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  Pharmacy Drug Licence No (DL No) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={drugLicenseNo}
+                  onChange={(e) => setDrugLicenseNo(e.target.value)}
+                  placeholder="RLF20KL2026000000 [Placeholder]"
+                  className="w-full p-2.5 border border-slate-300 rounded-lg font-mono text-xs"
+                />
+              </div>
+            </div>
+
             <div>
               <label className="block font-bold text-slate-700 mb-1">
-                GST / Tax Compliance Note (Displayed on Receipts) *
+                GST / Tax Compliance Note (Clinic Services Exempt · Pharmacy 5% GST) *
               </label>
               <input
                 type="text"

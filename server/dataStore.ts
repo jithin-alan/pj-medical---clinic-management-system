@@ -27,6 +27,8 @@ import {
   BrandGenericMasterEntry,
   SafetyWarning,
   SafetyEvaluationResult,
+  SafetyPatientContext,
+  SafetyRecommendedRange,
 } from './types';
 import {
   INITIAL_PEDIATRIC_DOSE_RULES,
@@ -383,186 +385,275 @@ class ClinicDataStore {
     return this.brandGenericMaster.length;
   }
 
-  // Safety Engine: Evaluate prescribed medications against pediatric dosing rules
-  public evaluatePediatricSafety(prescribedMedicines: PrescribedMedicine[]): SafetyEvaluationResult {
+  private readonly ADULT_DOSE_LIMITS: Record<string, { maxSingleMg: number; maxDailyMg: number; label: string }> = {
+    'paracetamol': { maxSingleMg: 1000, maxDailyMg: 4000, label: 'Paracetamol' },
+    'acetaminophen': { maxSingleMg: 1000, maxDailyMg: 4000, label: 'Paracetamol' },
+    'ibuprofen': { maxSingleMg: 800, maxDailyMg: 2400, label: 'Ibuprofen' },
+    'amoxicillin': { maxSingleMg: 1000, maxDailyMg: 3000, label: 'Amoxicillin' },
+    'amoxicillin clavulanic acid': { maxSingleMg: 875, maxDailyMg: 1750, label: 'Amoxicillin component' },
+    'azithromycin': { maxSingleMg: 500, maxDailyMg: 1000, label: 'Azithromycin' },
+    'cefixime': { maxSingleMg: 400, maxDailyMg: 400, label: 'Cefixime' },
+    'cefpodoxime': { maxSingleMg: 400, maxDailyMg: 800, label: 'Cefpodoxime' },
+    'cephalexin': { maxSingleMg: 1000, maxDailyMg: 4000, label: 'Cephalexin' },
+    'cefadroxil': { maxSingleMg: 1000, maxDailyMg: 2000, label: 'Cefadroxil' },
+    'cefuroxime': { maxSingleMg: 500, maxDailyMg: 1000, label: 'Cefuroxime' },
+    'cefotaxime': { maxSingleMg: 2000, maxDailyMg: 12000, label: 'Cefotaxime' },
+    'ciprofloxacin': { maxSingleMg: 750, maxDailyMg: 1500, label: 'Ciprofloxacin' },
+    'clarithromycin': { maxSingleMg: 500, maxDailyMg: 1000, label: 'Clarithromycin' },
+    'metronidazole': { maxSingleMg: 800, maxDailyMg: 2400, label: 'Metronidazole' },
+    'pantoprazole': { maxSingleMg: 40, maxDailyMg: 80, label: 'Pantoprazole' },
+    'omeprazole': { maxSingleMg: 40, maxDailyMg: 80, label: 'Omeprazole' },
+    'esomeprazole': { maxSingleMg: 40, maxDailyMg: 80, label: 'Esomeprazole' },
+    'rabeprazole': { maxSingleMg: 20, maxDailyMg: 40, label: 'Rabeprazole' },
+    'rabeprazole sodium': { maxSingleMg: 20, maxDailyMg: 40, label: 'Rabeprazole' },
+    'ranitidine': { maxSingleMg: 150, maxDailyMg: 300, label: 'Ranitidine' },
+    'ranitidine hydrochloride': { maxSingleMg: 150, maxDailyMg: 300, label: 'Ranitidine' },
+    'cetirizine': { maxSingleMg: 10, maxDailyMg: 10, label: 'Cetirizine' },
+    'cetirizine hydrochloride': { maxSingleMg: 10, maxDailyMg: 10, label: 'Cetirizine' },
+    'levocetirizine': { maxSingleMg: 5, maxDailyMg: 5, label: 'Levocetirizine' },
+    'chlorpheniramine': { maxSingleMg: 4, maxDailyMg: 24, label: 'Chlorpheniramine' },
+    'pheniramine': { maxSingleMg: 25, maxDailyMg: 75, label: 'Pheniramine' },
+    'pheniramine maleate': { maxSingleMg: 25, maxDailyMg: 75, label: 'Pheniramine' },
+    'ondansetron': { maxSingleMg: 8, maxDailyMg: 24, label: 'Ondansetron' },
+    'domperidone': { maxSingleMg: 10, maxDailyMg: 30, label: 'Domperidone' },
+    'mefenamic acid': { maxSingleMg: 500, maxDailyMg: 1500, label: 'Mefenamic acid' },
+    'diclofenac': { maxSingleMg: 75, maxDailyMg: 150, label: 'Diclofenac' },
+    'diclofenac sodium': { maxSingleMg: 75, maxDailyMg: 150, label: 'Diclofenac' },
+    'tramadol': { maxSingleMg: 100, maxDailyMg: 400, label: 'Tramadol' },
+    'tramadol hydrochloride': { maxSingleMg: 100, maxDailyMg: 400, label: 'Tramadol' },
+    'metformin': { maxSingleMg: 1000, maxDailyMg: 2550, label: 'Metformin' },
+    'metformin hydrochloride': { maxSingleMg: 1000, maxDailyMg: 2550, label: 'Metformin' },
+    'glimepiride': { maxSingleMg: 4, maxDailyMg: 8, label: 'Glimepiride' },
+    'amlodipine': { maxSingleMg: 10, maxDailyMg: 10, label: 'Amlodipine' },
+    'amlodipine besylate': { maxSingleMg: 10, maxDailyMg: 10, label: 'Amlodipine' },
+    'telmisartan': { maxSingleMg: 80, maxDailyMg: 80, label: 'Telmisartan' },
+    'atorvastatin': { maxSingleMg: 80, maxDailyMg: 80, label: 'Atorvastatin' },
+    'prednisolone': { maxSingleMg: 60, maxDailyMg: 80, label: 'Prednisolone' },
+    'albendazole': { maxSingleMg: 400, maxDailyMg: 800, label: 'Albendazole' },
+    'acyclovir': { maxSingleMg: 800, maxDailyMg: 4000, label: 'Acyclovir' },
+    'montelukast': { maxSingleMg: 10, maxDailyMg: 10, label: 'Montelukast' },
+  };
+
+  // Safety Engine: Evaluate prescribed medications for pediatric & adult dosing, age restrictions, and allergies
+  public evaluatePediatricSafety(
+    prescribedMedicines: PrescribedMedicine[],
+    patientContext?: SafetyPatientContext
+  ): SafetyEvaluationResult {
     const warnings: SafetyWarning[] = [];
+    const ctx = this.resolveSafetyPatientContext(prescribedMedicines, patientContext);
 
-    for (const prescribed of prescribedMedicines) {
-      // Find matching pediatric dosing rule by generic name OR brand name
-      // Extract generic name from "Brand (generic)" format if present
-      const fullName = prescribed.drugName.toLowerCase();
-      const genericMatch = fullName.match(/\(([^)]+)\)$/);
-      const searchNames = [fullName];
-      if (genericMatch) {
-        searchNames.push(genericMatch[1].toLowerCase());
-      }
+    prescribedMedicines.forEach((prescribed, medIndex) => {
+      if (!prescribed || !prescribed.drugName?.trim()) return;
 
-      const dosingRule = this.pediatricDosingRules.find(
-        (rule) => searchNames.some(name => rule.genericName === name) || rule.brandNames.some(b => searchNames.some(name => b.toLowerCase() === name))
+      const { catalogDrug, dosingRule, adultLimit } = this.findDrugAndRule(prescribed);
+      const patientAllergies = Array.from(
+        new Set([...ctx.allergies, ...(prescribed.allergies || [])].map((a) => a.trim()).filter(Boolean))
       );
 
-      if (!dosingRule) {
-        // No dosing rule found - this is an unknown drug for pediatrics
-        warnings.push({
-          type: 'no_dosing_rule',
-          severity: 'important',
-          message: `No pediatric dosing rule found for "${prescribed.drugName}". Doctor should verify appropriateness.`,
-          details: `Generic name "${prescribed.drugName}" not in pediatric dosing rules database.`,
-        });
-        continue;
-      }
-
-      // Check dosing type and evaluate accordingly
-      switch (dosingRule.dosingType) {
-        case 'weight_based': {
-          // Parse dose from prescription - extract mg value from dose string
-          const prescribedDoseMg = this.extractDoseMg(prescribed.dose, prescribed.strength);
-          // Use a default weight of 10kg if not available; in production this would come from patient context
-          const patientWeightKg = (prescribed as any).patientMrn ? this.getPatientWeightFromMRN((prescribed as any).patientMrn) : 10;
-          const doseMgPerKg = prescribedDoseMg / Math.max(patientWeightKg, 1);
-
-          // Check dose range
-          if (doseMgPerKg < dosingRule.doseMgPerKgMin) {
-            warnings.push({
-              type: 'dose_too_low',
-              severity: 'important',
-              message: `Dose too low for ${prescribed.drugName}: ${doseMgPerKg.toFixed(1)} mg/kg is below minimum ${dosingRule.doseMgPerKgMin} mg/kg`,
-              details: `Minimum therapeutic dose is ${dosingRule.doseMgPerKgMin} mg/kg. Consider increasing dose.`,
-            });
-          }
-          if (doseMgPerKg > dosingRule.doseMgPerKgMax) {
-            warnings.push({
-              type: 'dose_too_high',
-              severity: 'important',
-              message: `Dose too high for ${prescribed.drugName}: ${doseMgPerKg.toFixed(1)} mg/kg exceeds maximum ${dosingRule.doseMgPerKgMax} mg/kg`,
-              details: `Maximum safe dose is ${dosingRule.doseMgPerKgMax} mg/kg. Reduce dose immediately.`,
-            });
-          }
-
-          // Check max single dose
-          if (dosingRule.maxSingleDoseMg !== null && prescribedDoseMg > dosingRule.maxSingleDoseMg) {
-            warnings.push({
-              type: 'max_single_dose_exceeded',
-              severity: 'important',
-              message: `Max single dose exceeded for ${prescribed.drugName}: ${prescribedDoseMg}mg exceeds ${dosingRule.maxSingleDoseMg}mg`,
-              details: `Maximum single dose is ${dosingRule.maxSingleDoseMg}mg.`,
-            });
-          }
-
-          // Check max daily dose
-          if (dosingRule.maxDosePerDayMg !== null) {
-            const dailyDoseMg = prescribedDoseMg * (24 / dosingRule.frequencyHours);
-            if (dailyDoseMg > dosingRule.maxDosePerDayMg) {
-              warnings.push({
-                type: 'max_daily_dose_exceeded',
-                severity: 'important',
-                message: `Max daily dose exceeded for ${prescribed.drugName}: ${dailyDoseMg.toFixed(1)}mg exceeds ${dosingRule.maxDosePerDayMg}mg`,
-                details: `Maximum daily dose is ${dosingRule.maxDosePerDayMg}mg.`,
-              });
-            }
-          }
-          break;
-        }
-
-        case 'age_banded': {
-          // Use a default age of 12 months if not available; in production this would come from patient context
-          const patientAgeMonths = ((prescribed as any).patientMrn) ? this.getPatientAgeFromMRN(((prescribed as any).patientMrn)) : 12;
-          const ageBandNote = dosingRule.ageBandNotes || '';
-
-          // Parse age band from note (e.g., "2-5y: 4 mg | 6-14y: 5 mg | >=15y: 10 mg")
-          const ageBandMatches = ageBandNote.match(/(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)y:\s*([\d.]+)\s*mg/gi);
-          if (ageBandMatches) {
-            for (const match of ageBandMatches) {
-              const [, ageMinStr, ageMaxStr, doseMgStr] = match.match(/(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)y:\s*([\d.]+)\s*mg/) || [];
-              if (ageMinStr && ageMaxStr && doseMgStr) {
-                const ageMin = parseFloat(ageMinStr);
-                const ageMax = parseFloat(ageMaxStr);
-                const doseMg = parseFloat(doseMgStr);
-
-                if (patientAgeMonths >= ageMin * 12 && patientAgeMonths <= ageMax * 12) {
-                  warnings.push({
-                    type: 'age_band_dose_info',
-                    severity: 'nit',
-                    message: ` ${prescribed.drugName}: Age-appropriate dose of ${doseMg}mg for ${ageMin}-${ageMax} years`,
-                    details: `Patient age ${Math.round(patientAgeMonths / 12)} years falls within ${ageMin}-${ageMax} year band.`,
-                  });
-                  break; // Only report first matching band
-                }
-              }
-            }
-          }
-          break;
-        }
-
-        case 'weight_banded': {
-          // Use a default weight of 10kg if not available; in production this would come from patient context
-          const patientWeightKg = ((prescribed as any).patientMrn) ? this.getPatientWeightFromMRN(((prescribed as any).patientMrn)) : 10;
-
-          // Parse weight band from note (e.g., "<=15kg: 30 | >15-23: 45 | >23-40: 60 | >40: 75 mg (q12h)")
-          const weightBandNote = dosingRule.ageBandNotes || '';
-          const weightBandMatches = weightBandNote.match(/(\S+kg):\s*([\d.]+)\s*mg/gi);
-          if (weightBandMatches) {
-            for (const match of weightBandMatches) {
-              const weightRangeMatch = match.match(/(\S+kg):/);
-              const doseMgMatch = match.match(/([\d.]+)\s*mg/);
-              if (!weightRangeMatch || !doseMgMatch) continue;
-              const weightRange = weightRangeMatch[1];
-              const doseMg = parseFloat(doseMgMatch[1]);
-
-              const weightKg = parseFloat(weightRange);
-              if ((weightRange.startsWith('<') && patientWeightKg <= weightKg) ||
-                  (weightRange.startsWith('>') && patientWeightKg > weightKg) ||
-                  (!weightRange.startsWith('<') && !weightRange.startsWith('>') && patientWeightKg === weightKg)) {
-                warnings.push({
-                  type: 'weight_band_dose_info',
-                  severity: 'nit',
-                  message: ` ${prescribed.drugName}: ${doseMg}mg for ${weightRange}`,
-                  details: `Patient weight ${patientWeightKg}kg falls within ${weightRange} band.`,
-                });
-                break;
-              }
-            }
-          }
-          break;
-        }
-
-        case 'event_based': {
-          // ORS and similar event-based dosing
-          warnings.push({
-            type: 'event_based_dose_info',
-            severity: 'nit',
-            message: ` ${prescribed.drugName}: Event-based dosing (not mg/kg)`,
-            details: `Dosing is based on clinical events (e.g., per loose stool, per vomit) rather than weight-based calculation.`,
-          });
-          break;
-        }
-      }
-
-      // Check contraindications - if patient has allergies that contraindicate this drug
-      if (prescribed.allergyWarningIgnored === true && prescribed.allergyWarningReason) {
-        warnings.push({
-          type: 'allergy_warning_ignored',
-          severity: 'important',
-          message: `Allergy warning for ${prescribed.drugName} was ignored: ${prescribed.allergyWarningReason}`,
-          details: 'Doctor acknowledged allergy warning but proceeded with prescription.',
-        });
-      }
-
-      // Check for contraindicated allergies from the dosing rule
-      if (dosingRule.contraindicatedAllergies && prescribed.allergies?.length) {
-        const contraindicated = dosingRule.contraindicatedAllergies.filter((allergy) =>
-          prescribed.allergies!.includes(allergy)
+      // 1. Check Allergies (covers BOTH clinic drugs & outside medicines)
+      if (!prescribed.allergyWarningIgnored && patientAllergies.length > 0) {
+        const matchedAllergies = this.findMatchingAllergies(
+          prescribed,
+          patientAllergies,
+          catalogDrug,
+          dosingRule
         );
-        if (contraindicated.length > 0) {
+        if (matchedAllergies.length > 0) {
           warnings.push({
             type: 'contraindicated_allergy',
             severity: 'important',
-            message: `Contraindicated allergy for ${prescribed.drugName}: ${contraindicated.join(', ')}`,
-            details: `Patient has ${contraindicated.join(' and ')} which contraindicates ${prescribed.drugName}.`,
+            drugName: prescribed.drugName,
+            medIndex,
+            message: `Contraindicated allergy for ${prescribed.drugName}: patient is allergic to ${matchedAllergies.join(', ')}.`,
+            details: `Recorded patient allergy (${matchedAllergies.join(', ')}) contraindicates ${prescribed.drugName}. Choose an alternative medication or document clinical override.`,
           });
         }
       }
-    }
+
+      // 2. Check Age Contraindications (Pediatric minAgeMonths)
+      if (ctx.isPediatric && dosingRule && dosingRule.minAgeMonths > 0 && ctx.ageMonths < dosingRule.minAgeMonths) {
+        warnings.push({
+          type: 'age_contraindication',
+          severity: 'important',
+          drugName: prescribed.drugName,
+          medIndex,
+          message: `Age contraindication for ${prescribed.drugName}: patient age (${ctx.ageMonths} mo) is below minimum safe age (${dosingRule.minAgeMonths} mo).`,
+          details: `${dosingRule.genericName} should not be used below ${dosingRule.minAgeMonths} months (${dosingRule.notes || 'consult pediatric reference'}).`,
+          recommendedRange: {
+            guidanceText: `Minimum safe age: ${dosingRule.minAgeMonths} months. Avoid in infants under ${dosingRule.minAgeMonths} months.`,
+          },
+        });
+      }
+
+      // 3. Parse single dose in mg & daily frequency
+      const genericKey = (
+        dosingRule?.genericName ||
+        catalogDrug?.genericName ||
+        prescribed.drugName
+      ).toLowerCase();
+      const prescribedDoseMg = this.extractDoseMg(prescribed.dose, prescribed.strength, genericKey);
+      const dosesPerDay = this.parseFrequencyPerDay(prescribed.frequency, dosingRule?.frequencyHours);
+      const dailyDoseMg = Number((prescribedDoseMg * dosesPerDay).toFixed(2));
+
+      // Skip mg-based dosing math if dose has no mg/g/mcg/ml/tab numerical value (e.g., creams, sachets, puffs)
+      if (prescribedDoseMg <= 0) {
+        return;
+      }
+
+      // 4A. Pediatric Dosing Evaluation (age <= 14)
+      if (ctx.isPediatric) {
+        if (dosingRule && dosingRule.dosingType === 'weight_based') {
+          const weightKg = Math.max(ctx.weightKg, 1);
+          const doseMgPerKg = prescribedDoseMg / weightKg;
+
+          const rawMinSingle = dosingRule.doseMgPerKgMin * weightKg;
+          const rawMaxSingle = dosingRule.doseMgPerKgMax * weightKg;
+          const effectiveMaxSingle =
+            dosingRule.maxSingleDoseMg !== null
+              ? Math.min(rawMaxSingle, dosingRule.maxSingleDoseMg)
+              : rawMaxSingle;
+          const effectiveMinSingle = Math.min(rawMinSingle, effectiveMaxSingle);
+          const effectiveMaxDaily =
+            dosingRule.maxDosePerDayMg ?? Number((effectiveMaxSingle * dosesPerDay).toFixed(1));
+
+          const unitHint = this.buildUnitConversionHint(
+            effectiveMinSingle,
+            effectiveMaxSingle,
+            prescribed.strength,
+            prescribed.form
+          );
+          const weightNote = ctx.isEstimatedWeight
+            ? ` (using age-estimated ${weightKg} kg — enter weight in Vitals for exact calculation)`
+            : ` (for ${weightKg} kg)`;
+
+          const recommendedRange: SafetyRecommendedRange = {
+            minSingleMg: Number(effectiveMinSingle.toFixed(1)),
+            maxSingleMg: Number(effectiveMaxSingle.toFixed(1)),
+            maxDailyMg: Number(effectiveMaxDaily.toFixed(1)),
+            weightKg,
+            isEstimatedWeight: ctx.isEstimatedWeight,
+            guidanceText: `Safe pediatric range${weightNote}: ${Number(effectiveMinSingle.toFixed(1))}–${Number(effectiveMaxSingle.toFixed(1))} mg per dose${unitHint}; max ${Number(effectiveMaxDaily.toFixed(1))} mg/day.`,
+          };
+
+          const singleMaxExceeded =
+            dosingRule.maxSingleDoseMg !== null && prescribedDoseMg > dosingRule.maxSingleDoseMg;
+          const weightMaxExceeded = doseMgPerKg > dosingRule.doseMgPerKgMax * 1.02;
+
+          if (singleMaxExceeded) {
+            warnings.push({
+              type: 'max_single_dose_exceeded',
+              severity: 'important',
+              drugName: prescribed.drugName,
+              medIndex,
+              message: `Overdose alert for ${prescribed.drugName}: single dose ${prescribedDoseMg} mg exceeds pediatric max single limit of ${dosingRule.maxSingleDoseMg} mg.`,
+              details: `Prescribed ${prescribedDoseMg} mg (${doseMgPerKg.toFixed(1)} mg/kg) for ${weightKg} kg child. Safe single dose is ${recommendedRange.minSingleMg}–${recommendedRange.maxSingleMg} mg.`,
+              recommendedRange,
+            });
+          } else if (weightMaxExceeded) {
+            warnings.push({
+              type: 'dose_too_high',
+              severity: 'important',
+              drugName: prescribed.drugName,
+              medIndex,
+              message: `Overdose alert for ${prescribed.drugName}: ${doseMgPerKg.toFixed(1)} mg/kg (${prescribedDoseMg} mg) exceeds max ${dosingRule.doseMgPerKgMax} mg/kg.`,
+              details: `For ${weightKg} kg child${ctx.isEstimatedWeight ? ' (age-estimated)' : ''}, maximum single dose is ${recommendedRange.maxSingleMg} mg. Reduce dose before dispensing.`,
+              recommendedRange,
+            });
+          } else if (doseMgPerKg < dosingRule.doseMgPerKgMin * 0.9) {
+            warnings.push({
+              type: 'dose_too_low',
+              severity: 'important',
+              drugName: prescribed.drugName,
+              medIndex,
+              message: `Sub-therapeutic dose for ${prescribed.drugName}: ${doseMgPerKg.toFixed(1)} mg/kg (${prescribedDoseMg} mg) is below minimum ${dosingRule.doseMgPerKgMin} mg/kg.`,
+              details: `Minimum therapeutic single dose for ${weightKg} kg is ${recommendedRange.minSingleMg} mg.`,
+              recommendedRange,
+            });
+          }
+
+          if (dosingRule.maxDosePerDayMg !== null && dailyDoseMg > dosingRule.maxDosePerDayMg) {
+            warnings.push({
+              type: 'max_daily_dose_exceeded',
+              severity: 'important',
+              drugName: prescribed.drugName,
+              medIndex,
+              message: `Daily overdose alert for ${prescribed.drugName}: ${dailyDoseMg.toFixed(1)} mg/day (${dosesPerDay}x/day) exceeds pediatric daily limit of ${dosingRule.maxDosePerDayMg} mg/day.`,
+              details: `Prescribed ${prescribedDoseMg} mg × ${dosesPerDay} doses/day = ${dailyDoseMg.toFixed(1)} mg/day. Maximum daily limit is ${dosingRule.maxDosePerDayMg} mg/day.`,
+              recommendedRange,
+            });
+          }
+          return;
+        }
+
+        // Pediatric fallback when no weight_based rule exists, still enforce adult cap if exceeded
+        if (adultLimit) {
+          const recommendedRange: SafetyRecommendedRange = {
+            maxSingleMg: adultLimit.maxSingleMg,
+            maxDailyMg: adultLimit.maxDailyMg,
+            guidanceText: `Max single dose: ${adultLimit.maxSingleMg} mg | Max daily dose: ${adultLimit.maxDailyMg} mg.`,
+          };
+          if (prescribedDoseMg > adultLimit.maxSingleMg) {
+            warnings.push({
+              type: 'max_single_dose_exceeded',
+              severity: 'important',
+              drugName: prescribed.drugName,
+              medIndex,
+              message: `Overdose alert for ${prescribed.drugName}: ${prescribedDoseMg} mg exceeds maximum single dose of ${adultLimit.maxSingleMg} mg.`,
+              details: `Prescribed single dose ${prescribedDoseMg} mg exceeds maximum ${adultLimit.maxSingleMg} mg.`,
+              recommendedRange,
+            });
+          }
+          if (dailyDoseMg > adultLimit.maxDailyMg) {
+            warnings.push({
+              type: 'max_daily_dose_exceeded',
+              severity: 'important',
+              drugName: prescribed.drugName,
+              medIndex,
+              message: `Daily overdose alert for ${prescribed.drugName}: ${dailyDoseMg.toFixed(1)} mg/day exceeds max ${adultLimit.maxDailyMg} mg/day.`,
+              details: `${prescribedDoseMg} mg × ${dosesPerDay}/day = ${dailyDoseMg.toFixed(1)} mg/day (max ${adultLimit.maxDailyMg} mg/day).`,
+              recommendedRange,
+            });
+          }
+        }
+        return;
+      }
+
+      // 4B. Adult Dosing Evaluation (age > 14): Check adult max single & daily limits
+      const adultMaxSingle = dosingRule?.adultMaxSingleDoseMg ?? adultLimit?.maxSingleMg ?? null;
+      const adultMaxDaily = dosingRule?.adultMaxDailyDoseMg ?? adultLimit?.maxDailyMg ?? null;
+
+      if (adultMaxSingle !== null || adultMaxDaily !== null) {
+        const recommendedRange: SafetyRecommendedRange = {
+          maxSingleMg: adultMaxSingle ?? undefined,
+          maxDailyMg: adultMaxDaily ?? undefined,
+          guidanceText: `Adult safe ceiling: ${adultMaxSingle ? `max ${adultMaxSingle} mg/dose` : ''}${adultMaxSingle && adultMaxDaily ? ' · ' : ''}${adultMaxDaily ? `max ${adultMaxDaily} mg/day` : ''}.`,
+        };
+
+        if (adultMaxSingle !== null && prescribedDoseMg > adultMaxSingle) {
+          warnings.push({
+            type: 'max_single_dose_exceeded',
+            severity: 'important',
+            drugName: prescribed.drugName,
+            medIndex,
+            message: `Adult overdose alert for ${prescribed.drugName}: single dose ${prescribedDoseMg} mg exceeds max single limit of ${adultMaxSingle} mg.`,
+            details: `Prescribed ${prescribedDoseMg} mg per dose for adult patient. Maximum recommended single adult dose is ${adultMaxSingle} mg.`,
+            recommendedRange,
+          });
+        }
+
+        if (adultMaxDaily !== null && dailyDoseMg > adultMaxDaily) {
+          warnings.push({
+            type: 'max_daily_dose_exceeded',
+            severity: 'important',
+            drugName: prescribed.drugName,
+            medIndex,
+            message: `Adult daily overdose alert for ${prescribed.drugName}: ${dailyDoseMg.toFixed(1)} mg/day (${dosesPerDay}x/day) exceeds max daily limit of ${adultMaxDaily} mg/day.`,
+            details: `Prescribed ${prescribedDoseMg} mg × ${dosesPerDay} doses/day = ${dailyDoseMg.toFixed(1)} mg/day. Maximum adult daily limit is ${adultMaxDaily} mg/day.`,
+            recommendedRange,
+          });
+        }
+      }
+    });
 
     return {
       warnings,
@@ -570,37 +661,438 @@ class ClinicDataStore {
     };
   }
 
-  // Helper: Extract dose in mg from dose string
-  private extractDoseMg(doseString: string, strength?: string, quantity?: number): number {
-    // Try to extract mg directly from dose string
-    const match = doseString.match(/(\d+(?:\.\d+)?)\s*mg/);
-    if (match) return parseFloat(match[1]);
+  private resolveSafetyPatientContext(
+    prescribedMedicines: PrescribedMedicine[],
+    patientContext?: SafetyPatientContext
+  ) {
+    const legacyMrn = (prescribedMedicines[0] as any)?.patientMrn as string | undefined;
+    const lookupMrn = patientContext?.mrn || legacyMrn;
+    const patient =
+      (patientContext?.patientId && this.patients.find((p) => p.id === patientContext.patientId)) ||
+      (lookupMrn && this.patients.find((p) => p.mrn.toLowerCase() === lookupMrn.toLowerCase())) ||
+      undefined;
 
-    // If dose is like "2 tab" or "1/4 tab" and strength is "500mg", calculate total
-    if (strength) {
-      const strengthMatch = strength.match(/(\d+(?:\.\d+)?)\s*mg/);
-      // Handle fractions like "1/4", "1/3", "1/2" as well as decimals/integers
-      const qtyMatch = doseString.match(/(\d+(?:\.\d+)?(?:\/\d+)?)/);
-      if (strengthMatch && qtyMatch) {
-        const strengthMg = parseFloat(strengthMatch[1]);
-        const qtyStr = qtyMatch[1];
-        let qty: number;
-        if (qtyStr.includes('/')) {
-          const [num, den] = qtyStr.split('/').map(parseFloat);
-          qty = den !== 0 ? num / den : 0;
-        } else {
-          qty = parseFloat(qtyStr);
+    const hasExplicitContext = Boolean(
+      patientContext &&
+        (patientContext.age !== undefined ||
+          patientContext.ageMonths !== undefined ||
+          patientContext.weightKg !== undefined ||
+          patientContext.mrn ||
+          patientContext.patientId)
+    );
+
+    let ageYears: number;
+    if (patientContext?.age !== undefined && !Number.isNaN(Number(patientContext.age))) {
+      ageYears = Number(patientContext.age);
+    } else if (patientContext?.ageMonths !== undefined && !Number.isNaN(Number(patientContext.ageMonths))) {
+      ageYears = Number(patientContext.ageMonths) / 12;
+    } else if (patient) {
+      ageYears = patient.age;
+    } else if (lookupMrn) {
+      ageYears = this.getPatientAgeFromMRN(lookupMrn) / 12;
+    } else {
+      ageYears = 1; // Legacy default for context-free /api/test/safety calls
+    }
+
+    const ageMonths =
+      patientContext?.ageMonths !== undefined && !Number.isNaN(Number(patientContext.ageMonths))
+        ? Number(patientContext.ageMonths)
+        : Math.round(ageYears * 12);
+
+    const isPediatric = ageYears <= 14;
+
+    let weightKg: number | null = null;
+    if (
+      patientContext?.weightKg !== undefined &&
+      patientContext.weightKg !== null &&
+      !Number.isNaN(Number(patientContext.weightKg)) &&
+      Number(patientContext.weightKg) > 0
+    ) {
+      weightKg = Number(patientContext.weightKg);
+    } else if (patient) {
+      const latestVisitWithWeight = [...this.visits]
+        .filter((v) => v.patientId === patient.id && v.caseSheet?.vitals?.weight)
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
+      if (latestVisitWithWeight?.caseSheet?.vitals?.weight) {
+        const parsed = parseFloat(latestVisitWithWeight.caseSheet.vitals.weight);
+        if (!Number.isNaN(parsed) && parsed > 0) {
+          weightKg = parsed;
         }
-        return strengthMg * qty;
       }
     }
+
+    let isEstimatedWeight = false;
+    if (!weightKg) {
+      if (!hasExplicitContext) {
+        weightKg = lookupMrn ? this.getPatientWeightFromMRN(lookupMrn) : 10;
+      } else if (isPediatric) {
+        isEstimatedWeight = true;
+        if (ageMonths < 12) {
+          weightKg = Math.max(3.5, Number(((ageMonths + 9) / 2).toFixed(1)));
+        } else if (ageYears <= 5) {
+          weightKg = Number(((ageYears + 4) * 2).toFixed(1));
+        } else {
+          weightKg = Number((ageYears * 3 + 3).toFixed(1));
+        }
+      } else {
+        isEstimatedWeight = true;
+        weightKg = 65;
+      }
+    }
+
+    const allergies = Array.from(
+      new Set([...(patient?.allergies || []), ...(patientContext?.allergies || [])].filter(Boolean))
+    );
+
+    return {
+      ageYears,
+      ageMonths,
+      isPediatric,
+      weightKg,
+      isEstimatedWeight,
+      allergies,
+    };
+  }
+
+  private findDrugAndRule(prescribed: PrescribedMedicine) {
+    const rawName = (prescribed.drugName || '').trim().toLowerCase();
+    const parenMatch = rawName.match(/^(.+?)\s*\(([^)]+)\)$/);
+    const brandPart = parenMatch ? parenMatch[1].trim() : rawName;
+    const genericPart = parenMatch ? parenMatch[2].trim() : '';
+    const strippedBrand = brandPart.replace(/\s+\d+(?:\.\d+)?\s*(?:mg|g|ml|mcg)?$/i, '').trim();
+
+    const candidateTokens = Array.from(
+      new Set(
+        [genericPart, brandPart, strippedBrand, rawName]
+          .flatMap((t) => t.split(/[+/]/).map((p) => p.trim()))
+          .concat([genericPart, brandPart, strippedBrand, rawName])
+          .filter(Boolean)
+      )
+    );
+
+    const catalogDrug =
+      (prescribed.drugId && this.drugs.find((d) => d.id === prescribed.drugId)) ||
+      this.drugs.find((d) => {
+        const dName = d.name.toLowerCase();
+        const dGen = d.genericName.toLowerCase();
+        return candidateTokens.some(
+          (tok) =>
+            dName === tok ||
+            dGen === tok ||
+            (tok.length >= 4 && (dName.startsWith(tok) || tok.startsWith(dName)))
+        );
+      });
+
+    const masterEntry = this.brandGenericMaster.find((m) => {
+      const mBrand = m.brandName.toLowerCase();
+      return candidateTokens.some(
+        (tok) => mBrand === tok || (tok.length >= 4 && (tok.startsWith(mBrand) || mBrand.startsWith(tok)))
+      );
+    });
+
+    const allSearchNames = Array.from(
+      new Set(
+        [
+          ...candidateTokens,
+          catalogDrug?.genericName.toLowerCase(),
+          catalogDrug?.name.toLowerCase(),
+          masterEntry?.genericName.toLowerCase(),
+        ].filter(Boolean) as string[]
+      )
+    );
+
+    const dosingRule =
+      this.pediatricDosingRules.find(
+        (rule) =>
+          rule.isActive !== false &&
+          (allSearchNames.some((n) => rule.genericName.toLowerCase() === n) ||
+            rule.brandNames.some((b) => allSearchNames.some((n) => b.toLowerCase() === n)))
+      ) ||
+      this.pediatricDosingRules.find(
+        (rule) =>
+          rule.isActive !== false &&
+          (allSearchNames.some(
+            (n) => n.length >= 4 && (n.includes(rule.genericName.toLowerCase()) || rule.genericName.toLowerCase().includes(n))
+          ) ||
+            rule.brandNames.some((b) => {
+              const bl = b.toLowerCase();
+              return allSearchNames.some((n) => n.length >= 4 && bl.length >= 4 && (n.startsWith(bl) || bl.startsWith(n)));
+            }))
+      );
+
+    let adultLimit: { maxSingleMg: number; maxDailyMg: number; label: string } | undefined;
+    const limitLookupOrder = [
+      dosingRule?.genericName.toLowerCase(),
+      catalogDrug?.genericName.toLowerCase(),
+      masterEntry?.genericName.toLowerCase(),
+      ...allSearchNames,
+    ].filter(Boolean) as string[];
+
+    for (const name of limitLookupOrder) {
+      if (this.ADULT_DOSE_LIMITS[name]) {
+        adultLimit = this.ADULT_DOSE_LIMITS[name];
+        break;
+      }
+      const key = Object.keys(this.ADULT_DOSE_LIMITS).find(
+        (k) => name === k || (name.length >= 5 && name.includes(k))
+      );
+      if (key) {
+        adultLimit = this.ADULT_DOSE_LIMITS[key];
+        break;
+      }
+    }
+
+    return { catalogDrug, masterEntry, dosingRule, adultLimit };
+  }
+
+  private findMatchingAllergies(
+    prescribed: PrescribedMedicine,
+    patientAllergies: string[],
+    catalogDrug?: DrugItem,
+    dosingRule?: PediatricDosingRule
+  ): string[] {
+    const classKeywords: Array<{ allergyTerms: string[]; drugTerms: string[] }> = [
+      {
+        allergyTerms: ['penicillin', 'penicillins', 'amoxicillin', 'beta-lactam'],
+        drugTerms: ['amoxicillin', 'ampicillin', 'augmentin', 'clavam', 'moxclav', 'novamox', 'piperacillin', 'penicillin', 'mox'],
+      },
+      {
+        allergyTerms: ['nsaid', 'nsaids', 'aspirin', 'ibuprofen', 'diclofenac', 'mefenamic'],
+        drugTerms: ['ibuprofen', 'diclofenac', 'mefenamic', 'aspirin', 'naproxen', 'ketorolac', 'aceclofenac', 'combiflam', 'brufen', 'ibugesic', 'voveran', 'meftal'],
+      },
+      {
+        allergyTerms: ['sulpha', 'sulfa', 'sulphonamide', 'sulfonamide', 'sulphonamides'],
+        drugTerms: ['glimepiride', 'amaryl', 'sulfamethoxazole', 'cotrimoxazole', 'septran', 'bactrim'],
+      },
+      {
+        allergyTerms: ['cephalosporin', 'cephalosporins'],
+        drugTerms: ['cefixime', 'cefpodoxime', 'cephalexin', 'cefadroxil', 'cefuroxime', 'cefotaxime', 'ceftriaxone', 'taxim', 'cepodem', 'zifi', 'mahacef'],
+      },
+      {
+        allergyTerms: ['macrolide', 'macrolides', 'azithromycin', 'erythromycin'],
+        drugTerms: ['azithromycin', 'clarithromycin', 'erythromycin', 'azee', 'azithral', 'claribid'],
+      },
+      {
+        allergyTerms: ['fluoroquinolone', 'fluoroquinolones', 'ciprofloxacin'],
+        drugTerms: ['ciprofloxacin', 'levofloxacin', 'ofloxacin', 'moxifloxacin', 'ciplox'],
+      },
+    ];
+
+    const haystack = `${prescribed.drugName} ${catalogDrug?.genericName || ''} ${dosingRule?.genericName || ''}`.toLowerCase();
+
+    return patientAllergies.filter((al) => {
+      const alLower = al.toLowerCase().trim();
+      if (!alLower) return false;
+
+      if (catalogDrug?.allergyClass && catalogDrug.allergyClass.toLowerCase().includes(alLower)) {
+        return true;
+      }
+      if (
+        catalogDrug?.contraindicatedAllergies?.some(
+          (c) => c.toLowerCase().includes(alLower) || alLower.includes(c.toLowerCase())
+        )
+      ) {
+        return true;
+      }
+      if (
+        dosingRule?.contraindicatedAllergies?.some(
+          (c) => c.toLowerCase().includes(alLower) || alLower.includes(c.toLowerCase())
+        )
+      ) {
+        return true;
+      }
+      if (haystack.includes(alLower)) {
+        return true;
+      }
+
+      return classKeywords.some(
+        (group) =>
+          group.allergyTerms.some((t) => alLower.includes(t) || t.includes(alLower)) &&
+          group.drugTerms.some((dt) => new RegExp(`\\b${dt}`, 'i').test(haystack))
+      );
+    });
+  }
+
+  private parseFrequencyPerDay(frequency?: string, fallbackHours?: number): number {
+    const f = (frequency || '').trim().toLowerCase();
+    if (!f) {
+      return fallbackHours && fallbackHours > 0 ? Math.max(1, Math.round(24 / fallbackHours)) : 1;
+    }
+
+    // Numeric schedule like 1-0-1, 1-1-1, 1-1-1-1
+    const dashMatch = f.match(/\b(\d+)\s*-\s*(\d+)\s*-\s*(\d+)(?:\s*-\s*(\d+))?\b/);
+    if (dashMatch) {
+      const slots = [dashMatch[1], dashMatch[2], dashMatch[3], dashMatch[4]]
+        .filter((x) => x !== undefined)
+        .map((x) => parseInt(x, 10));
+      const nonZeroCount = slots.filter((n) => n > 0).length;
+      if (nonZeroCount > 0) return nonZeroCount;
+    }
+
+    // q6h, q8h, q12h, q24h, every 6 hours
+    const qhMatch = f.match(/\bq\s*(\d+)\s*h\b|every\s*(\d+)\s*(?:hr|hrs|hour|hours)/);
+    if (qhMatch) {
+      const hrs = parseFloat(qhMatch[1] || qhMatch[2]);
+      if (hrs > 0 && hrs <= 24) return Math.max(1, Math.round(24 / hrs));
+    }
+
+    const timesMatch = f.match(/(\d+)\s*(?:times|x)\s*(?:daily|a\s*day|\/day)/);
+    if (timesMatch) {
+      const count = parseInt(timesMatch[1], 10);
+      if (count > 0) return count;
+    }
+
+    if (/\b(qid|qds|four times)\b/.test(f)) return 4;
+    if (/\b(tds|tid|thrice|three times)\b/.test(f)) return 3;
+    if (/\b(bd|bid|twice)\b/.test(f)) return 2;
+    if (/\b(od|once|hs|night|bedtime|qam|qpm|stat|single)\b/.test(f)) return 1;
+
+    return fallbackHours && fallbackHours > 0 ? Math.max(1, Math.round(24 / fallbackHours)) : 1;
+  }
+
+  private parseStrengthMg(strength?: string, genericKey?: string): number {
+    if (!strength) return 0;
+    const s = strength.trim().toLowerCase();
+
+    // Handle Augmentin / co-amoxiclav component ratio (per amoxicillin component)
+    if (genericKey && genericKey.includes('amoxicillin') && genericKey.includes('clavulan')) {
+      const mgMatch = s.match(/(\d+(?:\.\d+)?)\s*mg/);
+      if (mgMatch) {
+        const val = parseFloat(mgMatch[1]);
+        if (Math.abs(val - 625) < 1) return 500;
+        if (Math.abs(val - 1000) < 1) return 875;
+        if (Math.abs(val - 375) < 1) return 250;
+        if (Math.abs(val - 228.5) < 1) return 200;
+        if (Math.abs(val - 457) < 1) return 400;
+        return val;
+      }
+    }
+
+    // Handle multi-component combination tablets like Montelukast + Levocetirizine (10mg/5mg)
+    if (genericKey && s.includes('/') && !s.includes('ml')) {
+      const parts = s.split('/');
+      if (genericKey.includes('levocetirizine') && parts[1]) {
+        const secondMatch = parts[1].match(/(\d+(?:\.\d+)?)\s*mg/);
+        if (secondMatch) return parseFloat(secondMatch[1]);
+      }
+    }
+
+    const mgMatch = s.match(/(\d+(?:\.\d+)?)\s*mg/);
+    if (mgMatch) return parseFloat(mgMatch[1]);
+
+    const gMatch = s.match(/(\d+(?:\.\d+)?)\s*(?:gm|g)\b/);
+    if (gMatch) return parseFloat(gMatch[1]) * 1000;
+
+    const mcgMatch = s.match(/(\d+(?:\.\d+)?)\s*mcg/);
+    if (mcgMatch) return parseFloat(mcgMatch[1]) / 1000;
+
+    return 0;
+  }
+
+  private buildUnitConversionHint(
+    minSingleMg: number,
+    maxSingleMg: number,
+    strength?: string,
+    form?: string
+  ): string {
+    if (!strength) return '';
+    const liquidMatch = strength.toLowerCase().match(/(\d+(?:\.\d+)?)\s*mg\s*\/\s*(\d+(?:\.\d+)?)\s*ml/);
+    if (liquidMatch) {
+      const mgPerUnit = parseFloat(liquidMatch[1]);
+      const mlUnit = parseFloat(liquidMatch[2]);
+      if (mgPerUnit > 0 && mlUnit > 0) {
+        const minMl = ((minSingleMg / mgPerUnit) * mlUnit).toFixed(1);
+        const maxMl = ((maxSingleMg / mgPerUnit) * mlUnit).toFixed(1);
+        return minMl === maxMl ? ` (~${minMl} ml)` : ` (~${minMl}–${maxMl} ml)`;
+      }
+    }
+    const mgMatch = strength.toLowerCase().match(/(\d+(?:\.\d+)?)\s*mg/);
+    if (mgMatch && form && /tablet|capsule/i.test(form)) {
+      const tabMg = parseFloat(mgMatch[1]);
+      if (tabMg > 0) {
+        const minTabs = (minSingleMg / tabMg).toFixed(2).replace(/\.?0+$/, '');
+        const maxTabs = (maxSingleMg / tabMg).toFixed(2).replace(/\.?0+$/, '');
+        return minTabs === maxTabs ? ` (~${minTabs} tab)` : ` (~${minTabs}–${maxTabs} tab)`;
+      }
+    }
+    return '';
+  }
+
+  // Helper: Extract dose in mg from dose string + strength
+  private extractDoseMg(doseString: string, strength?: string, genericKey?: string): number {
+    const d = (doseString || '').trim().toLowerCase();
+    if (!d) return 0;
+
+    // Direct mg value (e.g., "650 mg", "1000mg")
+    const mgMatch = d.match(/(\d+(?:\.\d+)?)\s*mg\b/);
+    if (mgMatch) {
+      const rawMg = parseFloat(mgMatch[1]);
+      if (genericKey && genericKey.includes('amoxicillin') && genericKey.includes('clavulan')) {
+        if (Math.abs(rawMg - 625) < 1) return 500;
+        if (Math.abs(rawMg - 1000) < 1) return 875;
+        if (Math.abs(rawMg - 375) < 1) return 250;
+      }
+      return rawMg;
+    }
+
+    // Direct g / gm value (e.g., "1 g", "1.5 gm")
+    const gMatch = d.match(/(\d+(?:\.\d+)?)\s*(?:gm|g)\b/);
+    if (gMatch) return parseFloat(gMatch[1]) * 1000;
+
+    // Direct mcg value
+    const mcgMatch = d.match(/(\d+(?:\.\d+)?)\s*mcg\b/);
+    if (mcgMatch) return parseFloat(mcgMatch[1]) / 1000;
+
+    // Liquid ml dose paired with mg/ml strength (e.g., "5 ml" with "250mg/5ml")
+    const mlMatch = d.match(/(\d+(?:\.\d+)?)\s*ml\b/);
+    if (mlMatch && strength) {
+      const liquidMatch = strength.toLowerCase().match(/(\d+(?:\.\d+)?)\s*mg\s*\/\s*(\d+(?:\.\d+)?)\s*ml/);
+      if (liquidMatch) {
+        const mlDose = parseFloat(mlMatch[1]);
+        const strMg = parseFloat(liquidMatch[1]);
+        const strMl = parseFloat(liquidMatch[2]);
+        if (strMl > 0) return Number(((mlDose / strMl) * strMg).toFixed(2));
+      }
+    }
+
+    // Tablet/capsule count or fraction (e.g. "2 tab", "1/2 tab", "1-2 tabs")
+    if (strength && !/\b(sachet|puff|drop|apply|local)\b/.test(d)) {
+      const strengthMg = this.parseStrengthMg(strength, genericKey);
+      if (strengthMg > 0) {
+        const rangeMatch = d.match(/(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)/);
+        if (rangeMatch) {
+          return Number((strengthMg * parseFloat(rangeMatch[2])).toFixed(2));
+        }
+        const qtyMatch = d.match(/(\d+(?:\.\d+)?(?:\/\d+)?)/);
+        if (qtyMatch) {
+          const qtyStr = qtyMatch[1];
+          let qty = 0;
+          if (qtyStr.includes('/')) {
+            const [num, den] = qtyStr.split('/').map(parseFloat);
+            qty = den !== 0 ? num / den : 0;
+          } else {
+            qty = parseFloat(qtyStr);
+          }
+          if (qty > 0) return Number((strengthMg * qty).toFixed(2));
+        }
+      }
+    }
+
     return 0;
   }
 
   // Helper: Get patient weight in kg from patient MRN
   private getPatientWeightFromMRN(patientMrn: string): number {
-    // In a real implementation, this would look up the patient's weight from the patient record
-    // For now, return a reasonable default based on typical pediatric ages
+    const patient = this.patients.find((p) => p.mrn.toLowerCase() === patientMrn.toLowerCase());
+    if (patient) {
+      const latestVisitWithWeight = [...this.visits]
+        .filter((v) => v.patientId === patient.id && v.caseSheet?.vitals?.weight)
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())[0];
+      if (latestVisitWithWeight?.caseSheet?.vitals?.weight) {
+        const parsed = parseFloat(latestVisitWithWeight.caseSheet.vitals.weight);
+        if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+      }
+    }
     const weightMap: Record<string, number> = {
       'PJ-000001': 12,
       'PJ-000002': 15,
@@ -614,8 +1106,10 @@ class ClinicDataStore {
 
   // Helper: Get patient age in months from patient MRN
   private getPatientAgeFromMRN(patientMrn: string): number {
-    // In a real implementation, this would look up the patient's age from the patient record
-    // For now, return a reasonable default based on typical pediatric ages
+    const patient = this.patients.find((p) => p.mrn.toLowerCase() === patientMrn.toLowerCase());
+    if (patient) {
+      return Math.round(patient.age * 12);
+    }
     const ageMap: Record<string, number> = {
       'PJ-000001': 24,
       'PJ-000002': 30,

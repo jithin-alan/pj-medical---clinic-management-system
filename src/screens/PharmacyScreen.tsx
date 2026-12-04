@@ -41,6 +41,21 @@ function getDaysUntilExpiry(expiryDateStr: string): number {
   return Math.ceil((exp - cur) / (1000 * 60 * 60 * 24));
 }
 
+const roundCurrency = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+
+const computeInclusiveGstBreakdown = (grossAmount: number, gstRate: number) => {
+  const rate = Number.isFinite(gstRate) && gstRate >= 0 ? gstRate : 5;
+  const gross = roundCurrency(grossAmount);
+  if (rate === 0 || gross <= 0) {
+    return { taxableAmount: gross, gstAmount: 0, cgstAmount: 0, sgstAmount: 0, gstRate: rate };
+  }
+  const taxableAmount = roundCurrency(gross / (1 + rate / 100));
+  const gstAmount = roundCurrency(gross - taxableAmount);
+  const cgstAmount = roundCurrency(gstAmount / 2);
+  const sgstAmount = roundCurrency(gstAmount - cgstAmount);
+  return { taxableAmount, gstAmount, cgstAmount, sgstAmount, gstRate: rate };
+};
+
 export const PharmacyScreen: React.FC = () => {
   const {
     visits,
@@ -81,27 +96,26 @@ export const PharmacyScreen: React.FC = () => {
     'dispensing_queue' | 'retail' | 'billed_patients' | 'inventory_batches' | 'stock_in' | 'write_off'
   >('dispensing_queue');
 
-  // STAGE B: The pharmacy queue reads the saved prescription from the server
+  // STAGE B: The pharmacy queue reads the saved prescription & unbilled OP procedures from the server
   const pharmacyQueue = useMemo(() => {
     return visits.filter((visit) => {
-      const hasInHouseMedicine = visit.prescriptions?.some(
-        (medicine) => !medicine.isOutsideMedicine
+      const hasInHouseMedicine = visit.prescriptions?.some((medicine) => !medicine.isOutsideMedicine);
+      const hasUndispensedMedicine = visit.prescriptions?.some(
+        (medicine) => !medicine.isOutsideMedicine && !medicine.dispensed
+      );
+      const hasUnbilledProcedures = visit.procedureOrders?.some(
+        (proc) => proc.status === 'UNBILLED' || (!proc.billed && proc.status !== 'GIVEN')
       );
 
-      // Check for unbilled procedures (pharmacy-administered: injections, procedures)
-      const hasUnbilledProcedures = (visit.procedureOrders || []).some(
-        (proc) => !proc.billed && proc.status !== 'GIVEN'
-      );
+      if (!hasUndispensedMedicine && !(hasInHouseMedicine && !visit.pharmacyBillId) && !hasUnbilledProcedures) {
+        return false;
+      }
 
-      if (!hasInHouseMedicine && !hasUnbilledProcedures) return false;
-
-      // Keep the patient in dispensing until the pharmacy bill is generated,
-      // including after all medicines have been dispensed.
+      // Show OP visits awaiting pharmacy billing, procedure billing, or nurse check (if pharmacy work remains)
       return (
         visit.status === 'waiting_pharmacy' ||
         visit.status === 'procedure_billing_pending' ||
-        visit.status === 'nurse_check_pending' ||
-        hasUnbilledProcedures // Include visits with unbilled procedures even if no medicines
+        visit.status === 'nurse_check_pending'
       );
     });
   }, [visits]);
@@ -119,6 +133,7 @@ export const PharmacyScreen: React.FC = () => {
 
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [upiRef, setUpiRef] = useState('');
+  const [selectedProcIdsByVisit, setSelectedProcIdsByVisit] = useState<Record<string, string[]>>({});
   const [retailName, setRetailName] = useState('');
   const [retailPhone, setRetailPhone] = useState('');
   const [retailPatientId, setRetailPatientId] = useState('');
@@ -133,6 +148,20 @@ export const PharmacyScreen: React.FC = () => {
   const retailScannerDetectorRef = useRef<any>(null);
 
   const retailTotal = retailCart.reduce((sum, item) => { const drug = drugs.find((d) => d.id === item.drugId); return sum + Number(drug?.unitPrice || 0) * item.qty; }, 0);
+  const retailGstSummary = retailCart.reduce(
+    (acc, item) => {
+      const drug = drugs.find((d) => d.id === item.drugId);
+      const gross = Number(drug?.unitPrice || 0) * item.qty;
+      const gst = computeInclusiveGstBreakdown(gross, drug?.gstRate ?? 5);
+      return {
+        taxableAmount: roundCurrency(acc.taxableAmount + gst.taxableAmount),
+        cgstAmount: roundCurrency(acc.cgstAmount + gst.cgstAmount),
+        sgstAmount: roundCurrency(acc.sgstAmount + gst.sgstAmount),
+        gstAmount: roundCurrency(acc.gstAmount + gst.gstAmount),
+      };
+    },
+    { taxableAmount: 0, cgstAmount: 0, sgstAmount: 0, gstAmount: 0 }
+  );
   const retailPredictions = retailSearch.trim()
     ? drugs.filter((drug) => `${drug.name} ${drug.strength}`.toLowerCase().includes(retailSearch.trim().toLowerCase())).slice(0, 8)
     : [];
@@ -599,9 +628,26 @@ export const PharmacyScreen: React.FC = () => {
       return;
     }
 
-    const ok = await billAndCompletePharmacy(activeVisit.id, paymentMethod, paymentMethod === 'upi' ? upiRef : undefined);
+    const unbilledProcIds = (activeVisit.procedureOrders || [])
+      .filter((p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN'))
+      .map((p) => p.procedureId);
+    const chosenProcIds = selectedProcIdsByVisit[activeVisit.id] !== undefined
+      ? unbilledProcIds.filter((id) => selectedProcIdsByVisit[activeVisit.id].includes(id))
+      : unbilledProcIds;
+
+    const ok = await billAndCompletePharmacy(
+      activeVisit.id,
+      paymentMethod,
+      paymentMethod === 'upi' ? upiRef : undefined,
+      chosenProcIds
+    );
     if (ok) {
       setUpiRef('');
+      setSelectedProcIdsByVisit((prev) => {
+        const next = { ...prev };
+        delete next[activeVisit.id];
+        return next;
+      });
     }
   };
 
@@ -723,7 +769,10 @@ export const PharmacyScreen: React.FC = () => {
               ) : pharmacyQueue.map((visit) => {
                 const patient = patients.find((p) => p.id === visit.patientId);
                 const medicines = visit.prescriptions || [];
+                const procs = visit.procedureOrders || [];
                 const clinicUndispensed = medicines.filter((p) => !p.isOutsideMedicine && !p.dispensed).length;
+                const unbilledProcCount = procs.filter((p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN')).length;
+                const totalPending = clinicUndispensed + unbilledProcCount;
                 return (
                   <button
                     key={visit.id}
@@ -737,14 +786,17 @@ export const PharmacyScreen: React.FC = () => {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-mono font-black text-sm text-slate-900">{visit.tokenNumber}</span>
-                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${clinicUndispensed ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
-                        {clinicUndispensed ? `${clinicUndispensed} pending` : 'Ready to bill'}
+                      <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${totalPending ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                        {clinicUndispensed ? `${clinicUndispensed} med${clinicUndispensed === 1 ? '' : 's'} pending` : unbilledProcCount ? `${unbilledProcCount} proc pending` : 'Ready to bill'}
                       </span>
                     </div>
                     <div className="mt-1 font-bold text-sm text-slate-900 truncate">{patient?.name}</div>
                     <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-500">
                       <span className="font-mono">{patient?.mrn}</span>
-                      <span>{medicines.length} med{medicines.length === 1 ? '' : 's'}, <span className="font-medium text-teal-600">{(activeVisit.procedureOrders || []).filter((p) => !p.billed && p.status !== 'GIVEN').length} procs</span></span>
+                      <span>
+                        {medicines.length} med{medicines.length === 1 ? '' : 's'}
+                        {unbilledProcCount > 0 ? ` · ${unbilledProcCount} inj/proc` : ''}
+                      </span>
                     </div>
                   </button>
                 );
@@ -762,17 +814,52 @@ export const PharmacyScreen: React.FC = () => {
               const allPrescriptions = activeVisit.prescriptions || [];
               const clinicMeds = allPrescriptions.filter((medicine) => !medicine.isOutsideMedicine);
               const dispensedMeds = clinicMeds.filter((medicine) => medicine.dispensed);
-              const unbilledProcedures = (activeVisit.procedureOrders || []).filter((p) => !p.billed && p.status !== 'GIVEN');
+              const allProcedureOrders = activeVisit.procedureOrders || [];
+              const unbilledProcedures = allProcedureOrders.filter(
+                (proc) => proc.status === 'UNBILLED' || (!proc.billed && proc.status !== 'GIVEN')
+              );
+              const activeSelectedProcIds =
+                selectedProcIdsByVisit[activeVisit.id] !== undefined
+                  ? unbilledProcedures
+                      .map((p) => p.procedureId)
+                      .filter((id) => selectedProcIdsByVisit[activeVisit.id].includes(id))
+                  : unbilledProcedures.map((p) => p.procedureId);
+              const selectedProcedures = unbilledProcedures.filter((p) =>
+                activeSelectedProcIds.includes(p.procedureId)
+              );
+              const toggleProcedureSelection = (procedureId: string) => {
+                setSelectedProcIdsByVisit((prev) => {
+                  const current =
+                    prev[activeVisit.id] !== undefined
+                      ? prev[activeVisit.id]
+                      : unbilledProcedures.map((p) => p.procedureId);
+                  const next = current.includes(procedureId)
+                    ? current.filter((id) => id !== procedureId)
+                    : [...current, procedureId];
+                  return { ...prev, [activeVisit.id]: next };
+                });
+              };
 
               const medsTotal = dispensedMeds.reduce(
                 (sum, medicine) => sum + (medicine.qtyDispensed || medicine.qtyToDispense || 1) * (medicine.unitPrice || 0),
                 0
               );
-              const proceduresTotal = unbilledProcedures.reduce(
-                (sum, proc) => sum + proc.totalPrice,
-                0
+              const proceduresTotal = selectedProcedures.reduce((sum, proc) => sum + proc.totalPrice, 0);
+              const billableTotal = roundCurrency(medsTotal + proceduresTotal);
+              const dispenseGstSummary = dispensedMeds.reduce(
+                (acc, medicine) => {
+                  const catalogDrug = drugs.find((drug) => drug.id === medicine.drugId || drug.name === medicine.drugName);
+                  const lineTotal = (medicine.qtyDispensed || medicine.qtyToDispense || 1) * (medicine.unitPrice || 0);
+                  const gst = computeInclusiveGstBreakdown(lineTotal, catalogDrug?.gstRate ?? 5);
+                  return {
+                    taxableAmount: roundCurrency(acc.taxableAmount + gst.taxableAmount),
+                    cgstAmount: roundCurrency(acc.cgstAmount + gst.cgstAmount),
+                    sgstAmount: roundCurrency(acc.sgstAmount + gst.sgstAmount),
+                    gstAmount: roundCurrency(acc.gstAmount + gst.gstAmount),
+                  };
+                },
+                { taxableAmount: 0, cgstAmount: 0, sgstAmount: 0, gstAmount: 0 }
               );
-              const billableTotal = medsTotal + proceduresTotal;
 
               return (
                 <>
@@ -847,7 +934,14 @@ export const PharmacyScreen: React.FC = () => {
                                     {isOutside && <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">Outside</span>}
                                     {hasAllergyConflict && <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">Allergy conflict</span>}
                                   </div>
-                                  <div className="text-[10px] text-slate-500 mt-0.5">{medicine.form} · {medicine.strength} · {medicine.frequency}</div>
+                                  <div className="text-[10px] text-slate-500 mt-0.5">
+                                    {medicine.form} · {medicine.strength} · {medicine.frequency}
+                                    {!isOutside && (
+                                      <span className="ml-1.5 font-mono text-slate-600">
+                                        · HSN {catalogDrug?.hsnCode || '30049099'} · GST {catalogDrug?.gstRate ?? 5}%
+                                      </span>
+                                    )}
+                                  </div>
                                   {medicine.instructions && <div className="text-[10px] text-slate-500 italic mt-0.5">{medicine.instructions}</div>}
                                 </td>
                                 <td className="px-3 py-2.5 text-center align-top">
@@ -870,6 +964,13 @@ export const PharmacyScreen: React.FC = () => {
                                 <td className="px-3 py-2.5 align-top">
                                   {isOutside ? (
                                     <span className="text-indigo-700 text-[11px]">Not stocked by clinic</span>
+                                  ) : isDispensed && medicine.dispensedBatchNumber ? (
+                                    <>
+                                      <div className="font-mono font-bold text-emerald-800">{medicine.dispensedBatchNumber}</div>
+                                      <div className="text-[10px] text-slate-600">
+                                        Exp {medicine.dispensedBatchExpiry || earliestBatch?.expiryDate || '-'}
+                                      </div>
+                                    </>
                                   ) : earliestBatch ? (
                                     <>
                                       <div className="font-mono font-bold text-slate-800">{earliestBatch.batchNumber}</div>
@@ -909,20 +1010,103 @@ export const PharmacyScreen: React.FC = () => {
                           )}
                         </tbody>
                       </table>
+
+                      {/* OP Doctor-Ordered Injections & Procedures (0% GST Exempt / SAC 9993) */}
+                      {allProcedureOrders.length > 0 && (
+                        <div className="border-t border-slate-200 bg-slate-50/40">
+                          <div className="px-3 py-2 border-b border-slate-200 flex items-center justify-between bg-slate-100/80">
+                            <div className="flex items-center gap-2">
+                              <h4 className="text-xs font-bold uppercase text-slate-800">
+                                OP Injections & Procedures ({allProcedureOrders.length})
+                              </h4>
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                0% GST Exempt · SAC 9993
+                              </span>
+                            </div>
+                            <span className="text-[10px] font-mono text-slate-500">
+                              {unbilledProcedures.length} unbilled · billed on same PHM receipt
+                            </span>
+                          </div>
+                          <div className="divide-y divide-slate-100">
+                            {allProcedureOrders.map((proc) => {
+                              const isGiven = proc.status === 'GIVEN' || proc.nurseGiven;
+                              const isAlreadyBilled = !isGiven && (proc.status === 'BILLED' || proc.billed);
+                              const isChecked = activeSelectedProcIds.includes(proc.procedureId);
+
+                              return (
+                                <label
+                                  key={proc.procedureId}
+                                  className={`px-3 py-2.5 flex items-center justify-between gap-3 text-xs ${
+                                    isGiven || isAlreadyBilled
+                                      ? 'bg-slate-50/70 text-slate-500 cursor-default'
+                                      : isChecked
+                                        ? 'bg-teal-50/40 hover:bg-teal-50/70 cursor-pointer'
+                                        : 'bg-white hover:bg-slate-50 cursor-pointer'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {!isGiven && !isAlreadyBilled ? (
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        onChange={() => toggleProcedureSelection(proc.procedureId)}
+                                        className="w-4 h-4 accent-teal-600 cursor-pointer shrink-0"
+                                      />
+                                    ) : (
+                                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="font-bold text-slate-900 truncate">{proc.name}</div>
+                                      <div className="text-[10px] text-slate-500">
+                                        Qty {proc.qty} × ₹{proc.unitPrice.toFixed(2)} · SAC 9993 · GST 0% (Exempt)
+                                        {proc.notes ? ` · ${proc.notes}` : ''}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-3 shrink-0">
+                                    <span className="font-mono font-bold text-slate-900">
+                                      ₹{proc.totalPrice.toFixed(2)}
+                                    </span>
+                                    {isGiven ? (
+                                      <span className="px-2 py-0.5 rounded bg-teal-100 text-teal-800 border border-teal-200 font-bold text-[10px]">
+                                        GIVEN
+                                      </span>
+                                    ) : isAlreadyBilled ? (
+                                      <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold text-[10px]">
+                                        BILLED {proc.billInvoiceNo ? `(${proc.billInvoiceNo})` : ''}
+                                      </span>
+                                    ) : (
+                                      <span className={`px-2 py-0.5 rounded font-bold text-[10px] border ${
+                                        isChecked
+                                          ? 'bg-teal-50 text-teal-800 border-teal-300'
+                                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                                      }`}>
+                                        {isChecked ? 'INCLUDE ON BILL' : 'UNBILLED'}
+                                      </span>
+                                    )}
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
 
                   {/* Billing footer */}
                   <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-3 py-2.5">
-                    {dispensedMeds.length === 0 && unbilledProcedures.length === 0 ? (
+                    {dispensedMeds.length === 0 && selectedProcedures.length === 0 ? (
                       <div className="h-14 flex items-center justify-center text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg">
-                        Dispense at least one clinic medicine or complete unbilled procedures to enable billing.
+                        Dispense at least one clinic medicine or select an unbilled injection/procedure to enable billing.
                       </div>
                     ) : (
                       <form onSubmit={handleGeneratePharmacyBill} className="grid grid-cols-[auto_minmax(210px,1fr)_auto_auto] gap-3 items-end">
                         <div>
                           <div className="text-[9px] uppercase font-bold text-slate-500 mb-1">Items</div>
-                          <div className="h-9 px-3 flex items-center rounded-lg border border-slate-200 bg-white font-bold text-slate-700">{dispensedMeds.length + unbilledProcedures.length}</div>
+                          <div className="h-9 px-3 flex items-center rounded-lg border border-slate-200 bg-white font-bold text-slate-700">
+                            {dispensedMeds.length + selectedProcedures.length}
+                          </div>
                         </div>
                         <div>
                           <div className="text-[9px] uppercase font-bold text-slate-500 mb-1">Payment</div>
@@ -936,23 +1120,34 @@ export const PharmacyScreen: React.FC = () => {
                           </div>
                         </div>
                         <div className="text-right">
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {dispensedMeds.length > 0 && (
+                              <>Taxable ₹{dispenseGstSummary.taxableAmount.toFixed(2)} · GST (5% Incl.) ₹{dispenseGstSummary.gstAmount.toFixed(2)}</>
+                            )}
+                            {dispensedMeds.length > 0 && proceduresTotal > 0 && ' · '}
+                            {proceduresTotal > 0 && (
+                              <>0% Exempt Proc ₹{proceduresTotal.toFixed(2)}</>
+                            )}
+                          </div>
                           <div className="text-[9px] uppercase font-bold text-slate-500">Net Payable</div>
                           <div className="text-xl font-black font-mono text-teal-800">₹{billableTotal.toFixed(2)}</div>
                         </div>
                         <div className="flex items-end gap-2">
-                          <button
-                            type="button"
-                            onClick={() => showConfirm({
-                              title: 'Cancel Pharmacy Bill?',
-                              message: `Cancel dispensing for ${dispensedMeds.length} medicine${dispensedMeds.length === 1 ? '' : 's'} and return the dispensed quantity to stock?`,
-                              confirmLabel: 'Cancel Bill & Restore Stock',
-                              isDestructive: true,
-                              onConfirm: () => cancelPharmacyDispensing(activeVisit.id),
-                            })}
-                            className="h-10 px-3 border border-rose-300 text-rose-700 bg-white hover:bg-rose-50 rounded-lg text-xs font-bold cursor-pointer"
-                          >
-                            Cancel Bill
-                          </button>
+                          {dispensedMeds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => showConfirm({
+                                title: 'Cancel Pharmacy Bill?',
+                                message: `Cancel dispensing for ${dispensedMeds.length} medicine${dispensedMeds.length === 1 ? '' : 's'} and return the dispensed quantity to stock?`,
+                                confirmLabel: 'Cancel Bill & Restore Stock',
+                                isDestructive: true,
+                                onConfirm: () => cancelPharmacyDispensing(activeVisit.id),
+                              })}
+                              className="h-10 px-3 border border-rose-300 text-rose-700 bg-white hover:bg-rose-50 rounded-lg text-xs font-bold cursor-pointer"
+                            >
+                              Cancel Bill
+                            </button>
+                          )}
                           <button type="submit" className="h-10 px-4 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shadow-xs">
                             <Printer className="w-4 h-4" /> Collect & Bill
                           </button>
@@ -1006,7 +1201,7 @@ export const PharmacyScreen: React.FC = () => {
                       const stock = batches.filter((b) => b.drugId === drug.id && !b.isWrittenOff).reduce((sum, b) => sum + b.quantity, 0);
                       return (
                         <button key={drug.id} onClick={() => addRetailDrug(drug.id)} className="w-full px-4 py-2.5 text-left hover:bg-teal-50 border-b border-slate-100 last:border-0 flex items-center justify-between cursor-pointer">
-                          <span><span className="font-bold text-sm text-slate-900">{drug.name} {drug.strength}</span><span className="block text-[11px] text-slate-500">{drug.form} · {drug.genericName}</span></span>
+                          <span><span className="font-bold text-sm text-slate-900">{drug.name} {drug.strength}</span><span className="block text-[11px] text-slate-500">{drug.form} · {drug.genericName} · HSN {drug.hsnCode || '30049099'} · GST {drug.gstRate ?? 5}%</span></span>
                           <span className="text-right"><span className="block text-xs font-bold text-teal-700">₹{drug.unitPrice}</span><span className={`text-[11px] ${stock <= drug.reorderLevel ? 'text-rose-600 font-bold' : 'text-slate-500'}`}>Stock: {stock}</span></span>
                         </button>
                       );
@@ -1034,17 +1229,31 @@ export const PharmacyScreen: React.FC = () => {
             <div className="min-h-0 flex-1 overflow-auto">
               <table className="w-full text-xs text-left">
                 <thead className="sticky top-0 z-10 bg-slate-100 text-slate-600 uppercase font-semibold border-b border-slate-200">
-                  <tr><th className="w-10 px-3 py-2.5 text-center">#</th><th className="px-3 py-2.5">Medicine / Batch</th><th className="px-3 py-2.5 text-center">Qty</th><th className="px-3 py-2.5">Dose</th><th className="px-3 py-2.5 text-center">Days</th><th className="px-3 py-2.5 text-right">Rate</th><th className="px-3 py-2.5 text-right">Amount</th><th className="w-12 px-3 py-2.5"></th></tr>
+                  <tr><th className="w-10 px-3 py-2.5 text-center">#</th><th className="px-3 py-2.5">Medicine / Batch / HSN</th><th className="px-3 py-2.5 text-center">Qty</th><th className="px-3 py-2.5">Dose</th><th className="px-3 py-2.5 text-center">Days</th><th className="px-3 py-2.5 text-right">Rate</th><th className="px-3 py-2.5 text-right">Amount</th><th className="w-12 px-3 py-2.5"></th></tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {retailCart.map((item, index) => {
                     const drug = drugs.find((d) => d.id === item.drugId);
-                    const stock = batches.filter((b) => b.drugId === item.drugId && !b.isWrittenOff).reduce((sum, b) => sum + b.quantity, 0);
+                    const activeDrugBatches = batches
+                      .filter((b) => b.drugId === item.drugId && b.status !== 'written_off' && !b.isWrittenOff && b.quantity > 0 && b.expiryDate >= CLINIC_CURRENT_DATE)
+                      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+                    const stock = activeDrugBatches.reduce((sum, b) => sum + b.quantity, 0);
+                    const fefoBatch = activeDrugBatches[0];
                     const validStock = Math.max(1, stock);
                     return (
                       <tr key={item.drugId} className="hover:bg-slate-50">
                         <td className="px-3 py-2.5 text-center font-mono text-slate-400">{index + 1}</td>
-                        <td className="px-3 py-2.5"><div className="font-bold text-sm text-slate-900">{drug?.name} {drug?.strength}</div><div className="text-[10px] text-slate-500">{drug?.form} · Stock {stock}</div></td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-bold text-sm text-slate-900">{drug?.name} {drug?.strength}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {drug?.form} · Stock {stock} · HSN {drug?.hsnCode || '30049099'} · GST {drug?.gstRate ?? 5}%
+                          </div>
+                          {fefoBatch && (
+                            <div className="text-[10px] font-mono text-teal-700 mt-0.5">
+                              FEFO Batch: {fefoBatch.batchNumber} · Exp {fefoBatch.expiryDate}
+                            </div>
+                          )}
+                        </td>
                         <td className="px-3 py-2.5"><input aria-label="Quantity" type="number" min="1" max={validStock} value={item.qty} onChange={(e) => setRetailCart((items) => items.map((it, i) => i === index ? { ...it, qty: Math.min(validStock, Math.max(1, Number(e.target.value) || 1)) } : it))} className="w-16 mx-auto block px-2 py-1.5 border border-slate-300 rounded-md text-center font-bold" /></td>
                         <td className="px-3 py-2.5"><input aria-label="Dosage" value={item.dosage} onChange={(e) => setRetailCart((items) => items.map((it, i) => i === index ? { ...it, dosage: e.target.value.replace(/[^0-9-]/g, '') } : it))} placeholder="1-0-1" className="w-24 px-2 py-1.5 border border-slate-300 rounded-md font-mono" /></td>
                         <td className="px-3 py-2.5"><input aria-label="Days" type="number" min="1" value={item.days} onChange={(e) => setRetailCart((items) => items.map((it, i) => i === index ? { ...it, days: Math.max(1, Number(e.target.value) || 1) } : it))} className="w-16 mx-auto block px-2 py-1.5 border border-slate-300 rounded-md text-center" /></td>
@@ -1063,10 +1272,10 @@ export const PharmacyScreen: React.FC = () => {
           </div>
 
           {/* Financial summary footer */}
-          <div className="shrink-0 grid grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_1fr_1.5fr] gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden shadow-xs">
-            <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">Subtotal</span><span className="font-mono font-bold text-slate-800">₹{retailTotal.toFixed(2)}</span></div>
-            <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">Discount</span><span className="font-mono font-bold text-slate-800">₹0.00</span></div>
-            <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">Tax (GST 0%)</span><span className="font-mono font-bold text-slate-800">₹0.00</span></div>
+          <div className="shrink-0 grid grid-cols-2 lg:grid-cols-[1fr_1fr_1.35fr_1fr_1.5fr] gap-px bg-slate-200 border border-slate-200 rounded-xl overflow-hidden shadow-xs">
+            <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">Gross (MRP Incl.)</span><span className="font-mono font-bold text-slate-800">₹{retailTotal.toFixed(2)}</span></div>
+            <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">Taxable Value</span><span className="font-mono font-bold text-slate-800">₹{retailGstSummary.taxableAmount.toFixed(2)}</span></div>
+            <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">GST (5% Incl. · CGST+SGST)</span><span className="font-mono font-bold text-slate-800">₹{retailGstSummary.gstAmount.toFixed(2)} <span className="text-[10px] font-normal text-slate-500">({retailGstSummary.cgstAmount.toFixed(2)}+{retailGstSummary.sgstAmount.toFixed(2)})</span></span></div>
             <div className="bg-white px-4 py-2"><span className="text-[10px] uppercase font-bold text-slate-500 block">Balance Due</span><span className="font-mono font-bold text-slate-800">₹{retailTotal.toFixed(2)}</span></div>
             <div className="bg-teal-700 text-white px-4 py-2 lg:col-span-1 col-span-2 flex items-center justify-between"><span className="text-xs uppercase font-bold">Net Payable</span><span className="text-2xl font-black font-mono">₹{retailTotal.toFixed(2)}</span></div>
           </div>
@@ -1166,7 +1375,10 @@ export const PharmacyScreen: React.FC = () => {
                           {bill.cashierName} ({bill.shift})
                         </td>
                         <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">
-                          ₹{bill.total.toFixed(2)}
+                          <div>₹{bill.total.toFixed(2)}</div>
+                          <div className="text-[10px] font-normal text-slate-500">
+                            GST: ₹{(bill.tax || 0).toFixed(2)} (Incl.)
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-center">
                           {isVoided ? (

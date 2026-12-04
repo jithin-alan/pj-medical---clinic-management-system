@@ -46,13 +46,23 @@ export const flushOfflineQueue = async () => {
 };
 
 export const installOfflineFetch = () => {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  if ((window.fetch as any).__pjOfflineWrapped) return;
+
   const originalFetch = window.fetch.bind(window);
 
-  window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+  const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(method) && url.startsWith('/api/') ||
-      !['GET', 'HEAD', 'OPTIONS'].includes(method) && new URL(url, window.location.origin).pathname.startsWith('/api/');
+    let isApiPath = url.startsWith('/api/');
+    if (!isApiPath) {
+      try {
+        isApiPath = new URL(url, window.location.origin).pathname.startsWith('/api/');
+      } catch {
+        isApiPath = false;
+      }
+    }
+    const isMutation = !['GET', 'HEAD', 'OPTIONS'].includes(method) && isApiPath;
 
     if (isMutation && !navigator.onLine) {
       const requestHeaders = init?.headers || (input instanceof Request ? input.headers : undefined);
@@ -77,6 +87,23 @@ export const installOfflineFetch = () => {
 
     return originalFetch(input, init);
   };
+
+  (wrappedFetch as any).__pjOfflineWrapped = true;
+
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(window, 'fetch');
+    if (!descriptor || descriptor.configurable) {
+      Object.defineProperty(window, 'fetch', {
+        value: wrappedFetch,
+        configurable: true,
+        writable: true,
+      });
+    } else if (descriptor.writable) {
+      window.fetch = wrappedFetch;
+    }
+  } catch {
+    // Fallback gracefully if global fetch is non-configurable/readonly in this environment
+  }
 };
 
 window.addEventListener('online', () => void flushOfflineQueue());

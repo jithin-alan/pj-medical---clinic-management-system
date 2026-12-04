@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
@@ -7,13 +8,13 @@ import {
   Patient,
   TokenVisit,
   Bill,
+  BillItem,
+  PaymentMethod,
   PrescribedMedicine,
   PrescribedProcedure,
   PrescribedLabTest,
   ClinicalTemplate,
   DrugBatch,
-  DrugItem,
-  ProcedureCatalogueItem,
   PatientStage,
   ShiftRecord,
   ShiftType
@@ -21,6 +22,21 @@ import {
 
 const getBilledItem = (items: Bill['items'], itemName: string) =>
   items.find((item) => item.name.replace(/^\[(Procedure|Lab)\]\s*/, '').trim() === itemName.trim());
+
+const roundCurrency = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+
+const computeInclusiveGstBreakdown = (grossAmount: number, gstRate: number) => {
+  const rate = Number.isFinite(gstRate) && gstRate >= 0 ? gstRate : 5;
+  const gross = roundCurrency(grossAmount);
+  if (rate === 0 || gross <= 0) {
+    return { taxableAmount: gross, gstAmount: 0, cgstAmount: 0, sgstAmount: 0, gstRate: rate };
+  }
+  const taxableAmount = roundCurrency(gross / (1 + rate / 100));
+  const gstAmount = roundCurrency(gross - taxableAmount);
+  const cgstAmount = roundCurrency(gstAmount / 2);
+  const sgstAmount = roundCurrency(gstAmount - cgstAmount);
+  return { taxableAmount, gstAmount, cgstAmount, sgstAmount, gstRate: rate };
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -78,13 +94,13 @@ app.post('/api/audit-logs', (req: Request, res: Response) => {
   res.json({ success: true, auditLogId: entry.id });
 });
 
-// Test pediatric safety evaluation
+// Test pediatric & adult safety evaluation
 app.post('/api/test/safety', (req: Request, res: Response) => {
-  const { medicines } = req.body;
+  const { medicines, patientContext } = req.body;
   if (!medicines || !Array.isArray(medicines)) {
     return res.status(400).json({ error: 'medicines array required' });
   }
-  const result = clinicStore.evaluatePediatricSafety(medicines);
+  const result = clinicStore.evaluatePediatricSafety(medicines, patientContext);
   res.json(result);
 });
 
@@ -323,6 +339,8 @@ app.post('/api/tokens', (req: Request, res: Response) => {
     patientId: patient.id,
     patientName: patient.name,
     patientMrn: patient.mrn,
+    patientAge: patient.age,
+    patientSex: patient.sex,
     items: [
       {
         name: isFollowUp
@@ -334,6 +352,10 @@ app.post('/api/tokens', (req: Request, res: Response) => {
       },
     ],
     subtotal: consultationFee,
+    taxableAmount: consultationFee,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    isGstExempt: true,
     tax: 0,
     total: consultationFee,
     paymentMethod: paymentMethod || 'cash',
@@ -419,19 +441,35 @@ app.post('/api/tokens/:id/call', (req: Request, res: Response) => {
   const doctor = clinicStore.doctors.find((d) => d.id === doctorId);
   if (!doctor) return res.status(400).json({ error: 'Doctor not found.' });
 
+  const visit = clinicStore.visits.find(
+    (v) => v.id === req.params.id && v.status === 'waiting_doctor'
+  );
+  if (!visit) {
+    return res.status(404).json({ error: 'Token not found in waiting queue.' });
+  }
+
+  const activeVisit = clinicStore.visits.find(
+    (v) => v.doctorId === doctorId && v.status === 'with_doctor'
+  );
+  if (activeVisit) {
+    return res.status(409).json({
+      error: `Token ${activeVisit.tokenNumber} is still in consultation. Finish it or return it to the queue before calling another patient.`,
+    });
+  }
+
   // Check if doctor is already in a room
-  // First try: doctor's scheduled room if it's free or already assigned to this doctor
+  // First try: doctor's scheduled room if it is free
   const docRoom = clinicStore.rooms.find((r) => r.id === doctor.roomId);
-  const doctorInScheduledRoom = docRoom && (docRoom.occupiedByDoctorId === null || docRoom.occupiedByDoctorId === doctorId);
+  const doctorInScheduledRoom = docRoom && docRoom.occupiedByDoctorId === null;
 
   // Find any room that's completely free
-  const freeRoom = clinicStore.rooms.find((r) => r.occupiedByDoctorId === null);
+  let freeRoom = clinicStore.rooms.find((r) => r.occupiedByDoctorId === null);
 
   if (doctorInScheduledRoom) {
-    // Doctor is in their scheduled room (or it's free) — use it
+    // Use the scheduled room when it is free.
     freeRoom = docRoom!;
   } else if (freeRoom) {
-    // Doctor's scheduled room is occupied by someone else; assign a different free room
+    // The scheduled room is occupied; use another free room.
     // freeRoom already identified above
   } else {
     // No room at all is free — return clear error showing room status
@@ -445,14 +483,6 @@ app.post('/api/tokens/:id/call', (req: Request, res: Response) => {
       roomStatus,
       message: 'Please finish the ongoing consultation in the occupied room before calling a new patient.',
     });
-  }
-
-  // Next waiting token for this doctor
-  const visit = clinicStore.visits.find(
-    (v) => v.id === req.params.id && v.status === 'waiting_doctor'
-  );
-  if (!visit) {
-    return res.status(404).json({ error: 'Token not found in waiting queue.' });
   }
 
   const timestamp = new Date().toISOString();
@@ -494,6 +524,53 @@ app.post('/api/tokens/:id/call', (req: Request, res: Response) => {
   });
 
   res.json({ success: true, visit, room: freeRoom });
+});
+
+app.post('/api/tokens/:id/return-to-queue', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+  if (visit.status !== 'with_doctor') {
+    return res.status(409).json({ error: 'Only an active consultation can be returned to the queue.' });
+  }
+
+  const timestamp = new Date().toISOString();
+  const previousRoom = visit.assignedRoom;
+  const occupiedRoom = clinicStore.rooms.find(
+    (room) => room.occupiedByDoctorId === visit.doctorId && room.currentTokenNumber === visit.tokenNumber
+  );
+  if (occupiedRoom) {
+    occupiedRoom.occupiedByDoctorId = null;
+    occupiedRoom.occupiedByDoctorName = null;
+    occupiedRoom.currentTokenNumber = null;
+    occupiedRoom.occupiedAt = null;
+  }
+
+  visit.status = 'waiting_doctor';
+  visit.assignedRoom = undefined;
+  visit.calledAt = undefined;
+  visit.stageHistory.push({
+    stage: 'waiting_doctor',
+    timestamp,
+    actorName: userName,
+    actorRole: 'Doctor',
+    notes: 'Returned to the waiting queue before consultation was saved.',
+  });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'TOKEN_RETURNED_TO_QUEUE',
+    `Token: ${visit.tokenNumber}`,
+    `Returned ${visit.tokenNumber} to the waiting queue without saving the current case-sheet draft.`,
+    patient?.mrn,
+    { status: 'with_doctor', room: previousRoom },
+    { status: 'waiting_doctor' }
+  );
+
+  clinicStore.broadcastUpdate('TOKEN_RETURNED_TO_QUEUE', { visitId: visit.id });
+  res.json({ success: true, visit });
 });
 
 app.post('/api/tokens/:id/case-sheet', (req: Request, res: Response) => {
@@ -766,9 +843,9 @@ app.post('/api/bills/lab/walk-in', (req: Request, res: Response) => {
   };
   const labBill: Bill = {
     id: `bill-${Date.now()}`, invoiceNo, ...documentAllocation, type: 'lab', visitId: labVisit.id, patientId: patient.id,
-    patientName: patient.name, patientMrn: patient.mrn,
+    patientName: patient.name, patientMrn: patient.mrn, patientAge: patient.age, patientSex: patient.sex,
     items: labOrders.map((item) => ({ name: item.name, qty: item.qty, unitPrice: item.unitPrice, total: item.totalPrice })),
-    subtotal, tax: 0, total: subtotal, paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined,
+    subtotal, taxableAmount: subtotal, cgstAmount: 0, sgstAmount: 0, isGstExempt: true, tax: 0, total: subtotal, paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined,
     cashierName: userName, shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'paid',
   };
   clinicStore.visits.unshift(labVisit);
@@ -814,7 +891,7 @@ app.post('/api/bills/procedure', (req: Request, res: Response) => {
 
   const combinedBill: Bill = {
     id: `bill-${Date.now()}`, invoiceNo, ...documentAllocation, type: 'procedure', visitId: visit.id, patientId: patient.id,
-    patientName: patient.name, patientMrn: patient.mrn, items: billingItems, subtotal, discountAmount, discountReason: appliedDiscountReason, tax: 0, total,
+    patientName: patient.name, patientMrn: patient.mrn, patientAge: patient.age, patientSex: patient.sex, items: billingItems, subtotal, taxableAmount: total, cgstAmount: 0, sgstAmount: 0, isGstExempt: true, discountAmount, discountReason: appliedDiscountReason, tax: 0, total,
     paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined, cashierName: userName,
     shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'paid'
   };
@@ -905,13 +982,17 @@ app.post('/api/procedures/:visitId/:procedureId/given', (req: Request, res: Resp
     });
   }
 
-  // Cross-check: Mismatch with billed invoice check
+  // Cross-check: Mismatch with billed invoice check (supports Reception procedure bills and Pharmacy combined OP bills)
   const procBill = clinicStore.bills.find(
-    (b) => b.type === 'procedure' && (b.visitId === visit.id || b.invoiceNo === visit.procedureBillId || b.invoiceNo === proc.billInvoiceNo)
+    (b) =>
+      !['voided', 'cancelled'].includes(b.status) &&
+      (b.type === 'procedure' || b.type === 'pharmacy') &&
+      (b.invoiceNo === proc.billInvoiceNo || b.visitId === visit.id || b.invoiceNo === visit.procedureBillId) &&
+      Boolean(getBilledItem(b.items, proc.name))
   );
   if (!procBill) {
     return res.status(400).json({
-      error: `BILL MISMATCH: No matching procedure invoice found for token ${visit.tokenNumber}!`,
+      error: `BILL MISMATCH: No matching paid invoice found for "${proc.name}" (Token ${visit.tokenNumber})!`,
     });
   }
 
@@ -1129,83 +1210,136 @@ app.post('/api/pharmacy/cancel', (req: Request, res: Response) => {
 
 app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
   const { role, userName } = getUserContext(req);
-  const { visitId, paymentMethod, upiRef } = req.body;
+  if (!['pharmacist', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only Pharmacy counter staff or Admin can generate pharmacy bills.' });
+  }
+
+  const visitId = typeof req.body?.visitId === 'string' ? req.body.visitId.trim() : '';
+  const paymentMethod: PaymentMethod = ['cash', 'upi', 'card'].includes(req.body?.paymentMethod)
+    ? req.body.paymentMethod
+    : 'cash';
+  const upiRef = typeof req.body?.upiRef === 'string' ? req.body.upiRef.trim() : '';
+  const requestedProcedureIds: string[] = Array.isArray(req.body?.procedureIds)
+    ? Array.from(new Set(req.body.procedureIds.map((id: unknown) => String(id).trim()).filter(Boolean)))
+    : [];
+
+  if (!visitId) return res.status(400).json({ error: 'Visit ID is required.' });
+  if (paymentMethod === 'upi' && !upiRef) {
+    return res.status(400).json({ error: 'UPI Transaction Reference No. is required for UPI payments.' });
+  }
 
   const visit = clinicStore.visits.find((v) => v.id === visitId);
   const patient = clinicStore.patients.find((p) => p.id === visit?.patientId);
   if (!visit || !patient) return res.status(404).json({ error: 'Visit or patient not found.' });
 
   const billableMeds = visit.prescriptions.filter((p) => !p.isOutsideMedicine && p.dispensed);
-  const unbilledProcedures = (visit.procedureOrders || []).filter((p) => !p.billed && p.status !== 'GIVEN');
+  const unbilledProcedures = visit.procedureOrders.filter(
+    (p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN')
+  );
 
-  if (billableMeds.length === 0 && unbilledProcedures.length === 0) {
-    return res.status(400).json({ error: 'No dispensed clinic medicines or unbilled procedures available to bill.' });
+  for (const procId of requestedProcedureIds) {
+    const order = visit.procedureOrders.find((p) => p.procedureId === procId);
+    if (!order) {
+      return res.status(400).json({ error: `Procedure order ${procId} was not found on this visit.` });
+    }
+    if (order.status !== 'UNBILLED' && (order.billed || order.status === 'GIVEN')) {
+      return res.status(409).json({
+        error: `Procedure "${order.name}" has already been billed${order.billInvoiceNo ? ` on ${order.billInvoiceNo}` : ''}.`,
+      });
+    }
+  }
+
+  const billableProcedures = requestedProcedureIds.length > 0
+    ? unbilledProcedures.filter((p) => requestedProcedureIds.includes(p.procedureId))
+    : [];
+
+  if (billableMeds.length === 0 && billableProcedures.length === 0) {
+    return res.status(400).json({
+      error: 'Dispense at least one clinic medicine or select an unbilled injection/procedure to bill.',
+    });
   }
 
   const timestamp = new Date().toISOString();
-  const today = timestamp.slice(0, 10);
   const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('PHM', timestamp);
+  const doctor = clinicStore.doctors.find((d) => d.id === visit.doctorId);
 
-  const items: Bill['items'] = [];
-  let subtotal = 0;
+  const stockDeductions: { drugId: string; drugName: string; batchId?: string; batchNumber: string; qty: number }[] = [];
+  const medicineItems = billableMeds.map((m) => {
+    const drug = clinicStore.drugs.find((d) => d.id === m.drugId || d.name === m.drugName);
+    const batch = m.dispensedBatchNumber
+      ? clinicStore.batches.find((b) => b.batchNumber === m.dispensedBatchNumber && (!drug || b.drugId === drug.id))
+      : undefined;
+    const qty = m.qtyDispensed || m.qtyToDispense || 1;
+    const unitPrice = Number(m.unitPrice ?? drug?.unitPrice ?? 0);
+    const lineTotal = roundCurrency(qty * unitPrice);
+    const hsnCode = drug?.hsnCode || '30049099';
+    const gst = computeInclusiveGstBreakdown(lineTotal, drug?.gstRate ?? 5);
+    const batchNumber = m.dispensedBatchNumber || batch?.batchNumber || 'FEFO';
+    const expiryDate = m.dispensedBatchExpiry || batch?.expiryDate || '';
 
-  // Process medications - apply GST from drug taxRate (default 5%)
-  for (const med of billableMeds) {
-    const drug = clinicStore.drugs.find((d) => d.id === (med.drugId || '')) || { hsnCode: '998716' as string, taxRate: 5, unitPrice: med.unitPrice || 0 };
-    const taxRate = drug.taxRate ?? 5;
-    const hsnCode = drug.hsnCode ?? '998716';
+    if (drug?.id || m.drugId) {
+      stockDeductions.push({
+        drugId: drug?.id || m.drugId || '',
+        drugName: m.drugName,
+        batchId: batch?.id,
+        batchNumber,
+        qty,
+      });
+    }
 
-    const qty = med.qtyDispensed || med.qtyToDispense || 1;
-    const unitPrice = med.unitPrice || 0;
-    const total = qty * unitPrice;
-    const subtotalItem = total;
-    const taxAmount = subtotalItem * (taxRate / 100);
-    const halfTax = taxAmount / 2;
-
-    items.push({
-      name: `${med.drugName} (${med.strength}) [Batch: ${med.dispensedBatchNumber || 'FEFO'}]`,
-      drugId: med.drugId,
+    return {
+      itemType: 'medicine' as const,
+      drugId: drug?.id || m.drugId,
+      name: `${m.drugName}${m.strength ? ` (${m.strength})` : ''}`,
+      qty,
+      unitPrice,
+      total: lineTotal,
+      dose: m.dose || '',
+      duration: m.duration || '',
+      batchNumber,
+      expiryDate,
       hsnCode,
-      qty,
-      unitPrice,
-      subtotal: subtotalItem,
-      taxRate,
-      cgstAmount: 0,
-      sgstAmount: 0,
-      igstAmount: 0,
-      total,
-      dose: med.dose || '',
-      duration: med.duration || '',
-      itemType: 'medication',
-    });
-    subtotal += subtotalItem;
-  }
+      gstRate: gst.gstRate,
+      isGstExempt: false,
+      taxableAmount: gst.taxableAmount,
+      cgstAmount: gst.cgstAmount,
+      sgstAmount: gst.sgstAmount,
+      gstAmount: gst.gstAmount,
+    };
+  });
 
-  // Process pharmacy-administered procedures/injections - GST = 0
-  for (const proc of unbilledProcedures) {
-    const qty = proc.qty || 1;
-    const unitPrice = proc.unitPrice || 0;
-    const total = qty * unitPrice;
-
-    items.push({
+  const procedureItems = billableProcedures.map((proc) => {
+    const lineTotal = roundCurrency(proc.totalPrice);
+    return {
+      itemType: 'procedure' as const,
+      procedureId: proc.procedureId,
+      serviceCode: proc.procedureId,
       name: `[Procedure] ${proc.name}`,
-      qty,
-      unitPrice,
-      subtotal: total,
-      taxRate: 0,
+      qty: proc.qty,
+      unitPrice: roundCurrency(proc.unitPrice),
+      total: lineTotal,
+      sacCode: '9993',
+      gstRate: 0,
+      isGstExempt: true,
+      taxableAmount: 0,
       cgstAmount: 0,
       sgstAmount: 0,
-      igstAmount: 0,
-      total,
-      notes: proc.notes,
-      itemType: 'procedure',
-    });
-    subtotal += total;
-  }
+      gstAmount: 0,
+    };
+  });
+
+  const items: BillItem[] = [...medicineItems, ...procedureItems];
+
+  const subtotal = roundCurrency(items.reduce((acc, i) => acc + i.total, 0));
+  const taxableAmount = roundCurrency(medicineItems.reduce((acc, i) => acc + (i.taxableAmount || 0), 0));
+  const exemptAmount = roundCurrency(procedureItems.reduce((acc, i) => acc + i.total, 0));
+  const cgstAmount = roundCurrency(medicineItems.reduce((acc, i) => acc + (i.cgstAmount || 0), 0));
+  const sgstAmount = roundCurrency(medicineItems.reduce((acc, i) => acc + (i.sgstAmount || 0), 0));
+  const totalGst = roundCurrency(cgstAmount + sgstAmount);
 
   const activeShift = clinicStore.shifts.find(
     (s) => s.department === 'pharmacy' && s.status === 'open'
-  ) || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[0] || { shiftType: 'Shift A' as ShiftType };
+  ) || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[1] || clinicStore.shifts[0] || { shiftType: 'Shift A' as ShiftType };
 
   const pharmacyBill: Bill = {
     id: `bill-${Date.now()}`,
@@ -1216,11 +1350,22 @@ app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
     patientId: patient.id,
     patientName: patient.name,
     patientMrn: patient.mrn,
+    patientAge: patient.age,
+    patientSex: patient.sex,
+    doctorId: visit.doctorId,
+    doctorName: doctor?.name,
     items,
     subtotal,
-    tax: 0,
+    taxableAmount,
+    exemptAmount,
+    cgstAmount,
+    sgstAmount,
+    isGstExempt: medicineItems.length === 0,
+    isRetailPharmacy: false,
+    tax: totalGst,
     total: subtotal,
-    paymentMethod: paymentMethod || 'cash',
+    stockDeductions,
+    paymentMethod,
     upiRef: upiRef || undefined,
     cashierName: userName,
     shift: activeShift.shiftType,
@@ -1228,25 +1373,44 @@ app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
     status: 'paid',
   };
 
-  // Update procedure orders status
-  unbilledProcedures.forEach((p) => { p.status = 'BILLED'; p.billed = true; p.billInvoiceNo = invoiceNo; });
+  billableProcedures.forEach((proc) => {
+    proc.status = 'BILLED';
+    proc.billed = true;
+    proc.billInvoiceNo = invoiceNo;
+  });
+  if (!visit.procedureBillId && billableProcedures.length > 0) {
+    visit.procedureBillId = invoiceNo;
+  }
 
-  visit.status = 'completed';
-  visit.completedAt = timestamp;
+  const hasRemainingUnbilledProcs = visit.procedureOrders.some(
+    (p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN')
+  );
+  const hasRemainingUnbilledLabs = (visit.labOrders || []).some(
+    (lab) => lab.status === 'UNBILLED' || (!lab.billed && lab.status !== 'REPORTED')
+  );
+  const hasPendingNurseProcs = visit.procedureOrders.some((p) => p.status !== 'GIVEN' && !p.nurseGiven);
+  const hasRemainingClinicMeds = visit.prescriptions.some((p) => !p.isOutsideMedicine && !p.dispensed);
+
+  let nextStage: PatientStage = 'completed';
+  if (hasRemainingUnbilledLabs || hasRemainingUnbilledProcs) {
+    nextStage = 'procedure_billing_pending';
+  } else if (hasPendingNurseProcs) {
+    nextStage = 'nurse_check_pending';
+  } else if (hasRemainingClinicMeds) {
+    nextStage = 'waiting_pharmacy';
+  }
+
+  visit.status = nextStage;
+  if (nextStage === 'completed') {
+    visit.completedAt = timestamp;
+  }
   visit.pharmacyBillId = invoiceNo;
-
-  // Build the items description for audit log
-  const itemDescriptions = items.map((i) => i.name).join(', ');
-  const procedureNotes = unbilledProcedures.length > 0
-    ? ` Includes ${unbilledProcedures.map((p) => `[Procedure] ${p.name}`).join(', ')}.`
-    : '';
-
   visit.stageHistory.push({
-    stage: 'completed',
+    stage: nextStage,
     timestamp,
     actorName: userName,
     actorRole: 'Pharmacist',
-    notes: `Pharmacy bill ${invoiceNo} paid (₹${subtotal} via ${(paymentMethod || 'cash').toUpperCase()}). Patient journey completed.${procedureNotes}`,
+    notes: `Pharmacy bill ${invoiceNo} paid (₹${subtotal}${totalGst > 0 ? `, incl. ₹${totalGst.toFixed(2)} GST` : ''}${exemptAmount > 0 ? `, incl. ₹${exemptAmount.toFixed(2)} 0% GST-exempt procedures` : ''} via ${paymentMethod.toUpperCase()}). ${nextStage === 'nurse_check_pending' ? 'Sent to Nurse for injection/procedure administration.' : nextStage === 'completed' ? 'Patient journey completed.' : `Next stage: ${nextStage.replace(/_/g, ' ')}.`}`,
   });
 
   clinicStore.finalizeInvoiceDocument(pharmacyBill);
@@ -1257,10 +1421,10 @@ app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
     userName,
     'BILL_PHARMACY',
     `Invoice: ${invoiceNo}`,
-    `Pharmacy invoice ${invoiceNo} generated for ₹${subtotal} via ${(paymentMethod || 'cash').toUpperCase()} for token ${visit.tokenNumber} (${patient.name}). Items: ${itemDescriptions}`,
+    `Pharmacy invoice ${invoiceNo} generated for ₹${subtotal} (5% Taxable ₹${taxableAmount.toFixed(2)}, GST ₹${totalGst.toFixed(2)}, 0% Exempt Procedures ₹${exemptAmount.toFixed(2)}) via ${paymentMethod.toUpperCase()} for token ${visit.tokenNumber} (${patient.name}). Items: ${items.map((i) => i.batchNumber ? `${i.name} [${i.batchNumber}]` : `${i.name} [SAC 9993]`).join(', ')}`,
     patient.mrn,
     null,
-    { invoiceNo, total: subtotal }
+    { invoiceNo, total: subtotal, taxableAmount, exemptAmount, cgstAmount, sgstAmount, tax: totalGst, procedureIds: billableProcedures.map((p) => p.procedureId) }
   );
 
   clinicStore.broadcastUpdate('PHARMACY_BILLED', { bill: pharmacyBill, visit });
@@ -1282,7 +1446,7 @@ app.post('/api/pharmacy/bill-retail', (req: Request, res: Response) => {
   const timestamp = new Date().toISOString();
   const today = timestamp.slice(0, 10);
   const requestedTotals = new Map<string, number>();
-  const billItems: Bill['items'] = [];
+  const validatedRequests: { drug: typeof clinicStore.drugs[number]; qty: number; dosage: string; days: number }[] = [];
 
   // Preflight every item and all stock before creating the patient or changing inventory.
   for (const requested of items) {
@@ -1293,8 +1457,7 @@ app.post('/api/pharmacy/bill-retail', (req: Request, res: Response) => {
     if (!/^\d+-\d+-\d+$/.test(dosage)) return res.status(400).json({ error: `Dosage for ${drug.name} must be in 0-0-0 format.` });
     requestedTotals.set(drug.id, (requestedTotals.get(drug.id) || 0) + qty);
     const days = Math.max(1, Number(requested.days) || 1);
-    const total = qty * Number(drug.unitPrice || 0);
-    billItems.push({ drugId: drug.id, name: `${drug.name} ${drug.strength}`.trim(), qty, unitPrice: Number(drug.unitPrice || 0), total, dose: dosage, duration: `${days} day${days === 1 ? '' : 's'}` });
+    validatedRequests.push({ drug, qty, dosage, days });
   }
 
   const preparedBatches = new Map<string, typeof clinicStore.batches>();
@@ -1321,33 +1484,61 @@ app.post('/api/pharmacy/bill-retail', (req: Request, res: Response) => {
     clinicStore.patients.unshift(patient);
   }
 
+  const billItems: Bill['items'] = [];
   const stockDeductions: { drugId: string; drugName: string; batchId: string; batchNumber: string; qty: number }[] = [];
-  // Payment has succeeded when this endpoint is reached; now apply FEFO stock deductions atomically per requested item.
-  for (const [drugId, qty] of requestedTotals.entries()) {
-    const drug = clinicStore.drugs.find((d) => d.id === drugId)!;
+  // Payment has succeeded when this endpoint is reached; now apply FEFO stock deductions per line item
+  // and emit one clean BillItem per batch deduction so every line has exact Batch No + Expiry Date, HSN, and GST.
+  for (const reqItem of validatedRequests) {
+    const { drug, qty, dosage, days } = reqItem;
     let remaining = qty;
-    for (const batch of preparedBatches.get(drugId) || []) {
+    for (const batch of preparedBatches.get(drug.id) || []) {
       if (remaining <= 0) break;
+      if (batch.quantity <= 0) continue;
       const taken = Math.min(batch.quantity, remaining);
       batch.quantity -= taken;
       remaining -= taken;
       stockDeductions.push({ drugId: drug.id, drugName: drug.name, batchId: batch.id, batchNumber: batch.batchNumber, qty: taken });
+
+      const unitPrice = Number(drug.unitPrice || 0);
+      const lineTotal = roundCurrency(taken * unitPrice);
+      const gst = computeInclusiveGstBreakdown(lineTotal, drug.gstRate ?? 5);
+      billItems.push({
+        drugId: drug.id,
+        name: `${drug.name}${drug.strength ? ` (${drug.strength})` : ''}`,
+        qty: taken,
+        unitPrice,
+        total: lineTotal,
+        dose: dosage,
+        duration: `${days} day${days === 1 ? '' : 's'}`,
+        batchNumber: batch.batchNumber,
+        expiryDate: batch.expiryDate,
+        hsnCode: drug.hsnCode || '30049099',
+        gstRate: gst.gstRate,
+        taxableAmount: gst.taxableAmount,
+        cgstAmount: gst.cgstAmount,
+        sgstAmount: gst.sgstAmount,
+        gstAmount: gst.gstAmount,
+      });
     }
   }
 
-  const subtotal = billItems.reduce((sum, item) => sum + item.total, 0);
+  const subtotal = roundCurrency(billItems.reduce((sum, item) => sum + item.total, 0));
+  const taxableAmount = roundCurrency(billItems.reduce((sum, item) => sum + (item.taxableAmount || 0), 0));
+  const cgstAmount = roundCurrency(billItems.reduce((sum, item) => sum + (item.cgstAmount || 0), 0));
+  const sgstAmount = roundCurrency(billItems.reduce((sum, item) => sum + (item.sgstAmount || 0), 0));
+  const totalGst = roundCurrency(cgstAmount + sgstAmount);
   const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('RPM', timestamp);
   const activeShift = clinicStore.shifts.find((s) => s.department === 'pharmacy' && s.status === 'open') || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[0];
   const bill: Bill = {
     id: `bill-${Date.now()}`, invoiceNo, ...documentAllocation, type: 'pharmacy', visitId: `retail-vis-${Date.now()}`,
-    patientId: patient.id, patientName: patient.name, patientMrn: patient.mrn,
-    items: billItems, subtotal, tax: 0, total: subtotal,
+    patientId: patient.id, patientName: patient.name, patientMrn: patient.mrn, patientAge: patient.age, patientSex: patient.sex,
+    items: billItems, subtotal, taxableAmount, cgstAmount, sgstAmount, isGstExempt: false, isRetailPharmacy: true, tax: totalGst, total: subtotal,
     paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined,
     cashierName: userName, shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'paid', stockDeductions,
   };
   clinicStore.finalizeInvoiceDocument(bill);
   clinicStore.bills.unshift(bill);
-  clinicStore.addAuditLog(role, userName, 'BILL_RETAIL_PHARMACY', `Invoice: ${invoiceNo}`, `Retail pharmacy invoice ${invoiceNo} for ${patient.name} (${patient.mrn}) total ₹${subtotal}. FEFO deductions: ${stockDeductions.map((d) => `${d.drugName} ${d.batchNumber} x${d.qty}`).join(', ')}`, patient.mrn, null, { invoiceNo, total: subtotal, stockDeductions });
+  clinicStore.addAuditLog(role, userName, 'BILL_RETAIL_PHARMACY', `Invoice: ${invoiceNo}`, `Retail pharmacy invoice ${invoiceNo} for ${patient.name} (${patient.mrn}) total ₹${subtotal} (Taxable ₹${taxableAmount.toFixed(2)}, GST ₹${totalGst.toFixed(2)}). FEFO deductions: ${stockDeductions.map((d) => `${d.drugName} ${d.batchNumber} x${d.qty}`).join(', ')}`, patient.mrn, null, { invoiceNo, total: subtotal, taxableAmount, cgstAmount, sgstAmount, tax: totalGst, stockDeductions });
   clinicStore.broadcastUpdate('RETAIL_PHARMACY_BILLED', { bill });
   res.status(201).json({ bill });
 });
@@ -1373,11 +1564,28 @@ const approveRefund = (req: Request, res: Response) => {
   if (bill.type === 'pharmacy') {
     const addedStock: { batch: any; qty: number }[] = [];
     const allocatedThisRefund = new Map<string, number>();
+    const refundedProcedures: string[] = [];
     for (const returned of refund.items) {
       const item = bill.items[returned.itemIndex];
       if (!item) return res.status(400).json({ error: 'A refunded item no longer exists on the invoice.' });
+      const isProcedureItem =
+        item.itemType === 'procedure' ||
+        Boolean(item.procedureId) ||
+        item.name.startsWith('[Procedure] ');
+      if (isProcedureItem) {
+        const procKey = item.procedureId || item.name.replace(/^\[Procedure\]\s*/, '').trim();
+        if (procKey) refundedProcedures.push(procKey);
+        continue;
+      }
       let remaining = returned.qty;
-      let deductions = (bill.stockDeductions || []).filter((d) => d.drugId === item.drugId && d.qty > 0);
+      let deductions = (bill.stockDeductions || []).filter((d) =>
+        d.qty > 0 &&
+        (item.batchNumber ? d.batchNumber === item.batchNumber && (!item.drugId || d.drugId === item.drugId) : d.drugId === item.drugId)
+      );
+      if (deductions.length === 0 && item.batchNumber) {
+        const directBatch = clinicStore.batches.find((batch) => batch.batchNumber === item.batchNumber && (!item.drugId || batch.drugId === item.drugId));
+        if (directBatch) deductions = [{ drugId: directBatch.drugId, drugName: item.name, batchId: directBatch.id, batchNumber: directBatch.batchNumber, qty: Number(item.qty || 0) }];
+      }
       if (deductions.length === 0) {
         const legacyBatch = clinicStore.batches.find((batch) => item.name.includes(batch.batchNumber));
         const legacyDrug = legacyBatch
@@ -1408,6 +1616,22 @@ const approveRefund = (req: Request, res: Response) => {
     for (const returned of refund.items) {
       const item = bill.items[returned.itemIndex];
       item.returnedQty = (item.returnedQty || 0) + returned.qty;
+    }
+    if (refundedProcedures.length > 0) {
+      const linkedVisit = clinicStore.visits.find((v) => v.id === bill.visitId);
+      if (linkedVisit) {
+        linkedVisit.procedureOrders.forEach((proc) => {
+          if (
+            !proc.nurseGiven &&
+            proc.billInvoiceNo === bill.invoiceNo &&
+            (refundedProcedures.includes(proc.procedureId) || refundedProcedures.includes(proc.name))
+          ) {
+            proc.status = 'UNBILLED';
+            proc.billed = false;
+            proc.billInvoiceNo = undefined;
+          }
+        });
+      }
     }
   }
 
@@ -1480,7 +1704,6 @@ const createRefundRequest = (req: Request, res: Response) => {
 };
 
 app.post('/api/bills/:id/refund', createRefundRequest);
-app.post('/api/refunds/:billId/:id/approve', approveRefund);
 app.post('/api/bills/:billId/refunds/:id/approve', approveRefund);
 
 // ----------------------------------------------------
@@ -1848,6 +2071,19 @@ const cancelInvoice = (req: Request, res: Response) => {
     timestamp,
   }];
 
+  if (bill.type === 'pharmacy' || bill.type === 'procedure') {
+    const linkedVisit = clinicStore.visits.find((v) => v.id === bill.visitId);
+    if (linkedVisit) {
+      linkedVisit.procedureOrders.forEach((proc) => {
+        if (!proc.nurseGiven && proc.billInvoiceNo === bill.invoiceNo) {
+          proc.status = 'UNBILLED';
+          proc.billed = false;
+          proc.billInvoiceNo = undefined;
+        }
+      });
+    }
+  }
+
   clinicStore.addAuditLog(
     role,
     userName,
@@ -1873,14 +2109,19 @@ app.post('/api/bills/:id/cancel', cancelInvoice);
 app.put('/api/settings', (req: Request, res: Response) => {
   const { role, userName } = getUserContext(req);
   const oldSettings = { ...clinicStore.settings };
-  clinicStore.settings = { ...clinicStore.settings, ...req.body };
+  clinicStore.settings = {
+    ...clinicStore.settings,
+    ...req.body,
+    pharmacyGstin: typeof req.body.pharmacyGstin === 'string' ? req.body.pharmacyGstin.trim() : clinicStore.settings.pharmacyGstin,
+    drugLicenseNo: typeof req.body.drugLicenseNo === 'string' ? req.body.drugLicenseNo.trim() : clinicStore.settings.drugLicenseNo,
+  };
 
   clinicStore.addAuditLog(
     role,
     userName,
     'UPDATE_SETTINGS',
     'Clinic Settings',
-    `Updated clinic settings (Name: ${clinicStore.settings.clinicName}, Reg: ${clinicStore.settings.regNumber}).`,
+    `Updated clinic settings (Name: ${clinicStore.settings.clinicName}, Reg: ${clinicStore.settings.regNumber}, GSTIN: ${clinicStore.settings.pharmacyGstin || '-'}, DL: ${clinicStore.settings.drugLicenseNo || '-'}).`,
     undefined,
     oldSettings,
     clinicStore.settings
@@ -1998,9 +2239,16 @@ app.post('/api/admin/reset', (req: Request, res: Response) => {
 // 13. VITE MIDDLEWARE / STATIC ASSETS
 // ----------------------------------------------------
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: { server: httpServer },
+        hmr: false,
+        ws: { server: httpServer },
+        allowedHosts: true,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -2011,7 +2259,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[PJ Medical Clinic] Outpatient Management Server running on port ${PORT}`);
   });
 }

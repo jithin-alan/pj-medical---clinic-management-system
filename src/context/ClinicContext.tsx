@@ -95,6 +95,7 @@ interface ClinicContextType {
     upiRef?: string;
   }) => Promise<{ visit: TokenVisit; bill: Bill } | null>;
   callNextToken: (doctorId: DoctorId, tokenId?: string) => Promise<boolean>;
+  returnVisitToQueue: (visitId: string) => Promise<boolean>;
   saveCaseSheet: (visitId: string, caseSheet: CaseSheet) => Promise<boolean>;
   updatePrescriptions: (visitId: string, prescriptions: PrescribedMedicine[]) => Promise<boolean>;
   updateProcedureOrders: (visitId: string, procedureOrders: PrescribedProcedure[]) => Promise<boolean>;
@@ -108,7 +109,7 @@ interface ClinicContextType {
   markProcedureNotGiven: (visitId: string, procedureId: string, reason: string) => Promise<boolean>;
   dispenseMedicine: (visitId: string, medicineIndex: number, qty: number) => Promise<boolean>;
   cancelPharmacyDispensing: (visitId: string) => Promise<boolean>;
-  billAndCompletePharmacy: (visitId: string, paymentMethod: PaymentMethod, upiRef?: string) => Promise<boolean>;
+  billAndCompletePharmacy: (visitId: string, paymentMethod: PaymentMethod, upiRef?: string, procedureIds?: string[]) => Promise<boolean>;
   billRetailPharmacy: (data: { patientId?: string; name: string; age: number; sex: 'Male' | 'Female' | 'Other'; phone: string; items: { drugId: string; dosage: string; days: number; qty: number }[]; paymentMethod: PaymentMethod; upiRef?: string }) => Promise<boolean>;
   returnPharmacyItems: (data: { billId: string; items?: { itemIndex: number; qty: number }[]; amount?: number; fullRefund?: boolean; reason: string; refundMethod: 'cash' | 'upi' | 'card'; idempotencyKey?: string }) => Promise<boolean>;
   approveRefund: (billId: string, refundId: string) => Promise<boolean>;
@@ -173,7 +174,9 @@ export const ClinicProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     address: 'Mammodu, Kollam, Kerala',
     phone: '+91 82821038615',
     regNumber: 'KL/TVL/2026/001 [Placeholder]',
-    gstNote: 'GST configuration pending - confirm with accountant.',
+    pharmacyGstin: '32AAACP0000A1Z5 [Placeholder]',
+    drugLicenseNo: 'RLF20KL2026000000 [Placeholder]',
+    gstNote: 'Clinic services (Consultation/Procedure/Lab) are GST-Exempt. Pharmacy medicines billed under 5% GST (2.5% CGST + 2.5% SGST).',
   });
   const [staffAccounts, setStaffAccounts] = useState<StaffAccount[]>([]);
   const [doctors, setDoctors] = useState<Doctor[]>([]);
@@ -545,6 +548,29 @@ export const ClinicProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     }
   };
 
+  const returnVisitToQueue = async (visitId: string): Promise<boolean> => {
+    try {
+      const res = await fetch(`/api/tokens/${visitId}/return-to-queue`, {
+        method: 'POST',
+        headers: getHeaders(),
+      });
+      const result = await res.json();
+      if (!res.ok && result.queued !== true) {
+        showToast('error', result.error || 'Could not return token to the queue.');
+        return false;
+      }
+      if (result.queued) {
+        showToast('info', 'Returning token to the queue will sync when online.', 'Offline Mode');
+        return true;
+      }
+      showToast('success', `Token ${result.visit.tokenNumber} returned to the waiting queue.`);
+      return true;
+    } catch (err) {
+      showToast('error', 'Network error returning token to the queue.');
+      return false;
+    }
+  };
+
   const saveCaseSheet = async (visitId: string, caseSheet: CaseSheet): Promise<boolean> => {
     try {
       const res = await fetch(`/api/tokens/${visitId}/case-sheet`, {
@@ -766,19 +792,27 @@ export const ClinicProvider: React.FC<{ children: ReactNode }> = ({ children }) 
     }
   };
 
-  const billAndCompletePharmacy = async (visitId: string, paymentMethod: PaymentMethod, upiRef?: string): Promise<boolean> => {
+  const billAndCompletePharmacy = async (
+    visitId: string,
+    paymentMethod: PaymentMethod,
+    upiRef?: string,
+    procedureIds?: string[]
+  ): Promise<boolean> => {
     try {
       const res = await fetch('/api/pharmacy/bill', {
         method: 'POST',
         headers: getHeaders(),
-        body: JSON.stringify({ visitId, paymentMethod, upiRef }),
+        body: JSON.stringify({ visitId, paymentMethod, upiRef, procedureIds }),
       });
       const result = await res.json();
       if (!res.ok) {
         showToast('error', result.error || 'Pharmacy billing failed.');
         return false;
       }
-      showToast('success', `Pharmacy invoice ${result.bill.invoiceNo} (₹${result.bill.total}) generated. Patient journey completed.`);
+      const nextMsg = result.visit?.status === 'nurse_check_pending'
+        ? 'Patient routed to Nurse for injection/procedure administration.'
+        : 'Patient journey completed.';
+      showToast('success', `Pharmacy invoice ${result.bill.invoiceNo} (₹${result.bill.total}) generated. ${nextMsg}`);
       setActiveReceiptBill(result.bill);
       return true;
     } catch (err) {
@@ -1139,6 +1173,7 @@ export const ClinicProvider: React.FC<{ children: ReactNode }> = ({ children }) 
         updatePatientDiscount,
         createTokenVisit,
         callNextToken,
+        returnVisitToQueue,
         saveCaseSheet,
         updatePrescriptions,
         updateProcedureOrders,
