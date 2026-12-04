@@ -160,14 +160,14 @@ export interface DrugItem {
   form: 'Tablet' | 'Capsule' | 'Syrup' | 'Injection' | 'Inhaler' | 'Ointment' | 'Sachet' | 'Drops';
   unitPrice: number;
   reorderLevel: number;
+  hsnCode: string;
+  gstRate: number;
   allergyClass?: string | null;
   contraindicatedAllergies?: string[];
   stockQty?: number;
   earliestBatchNumber?: string | null;
   earliestExpiryDate?: string | null;
   isNearExpiry?: boolean;
-  hsnCode?: string;
-  taxRate?: number;
 }
 
 export interface PrescribedMedicine {
@@ -191,6 +191,7 @@ export interface PrescribedMedicine {
   allergyWarningIgnored?: boolean;
   allergyWarningReason?: string;
   allergies?: string[];
+  safetyAcknowledgedKey?: string;
 }
 
 export interface LabTestCatalogueItem {
@@ -248,6 +249,10 @@ export interface PrescribedProcedure {
   nurseNote?: string;
 }
 
+// Type aliases for backward compatibility
+export type ProcedureOrder = PrescribedProcedure;
+export type UserRole = Role;
+
 export interface TokenVisit {
   id: string;
   tokenNumber: string; // e.g. D1-001, D2-002, D3-001
@@ -279,26 +284,31 @@ export interface TokenVisit {
 }
 
 export interface BillItem {
+  itemType?: 'medicine' | 'procedure' | 'consultation' | 'lab';
   drugId?: string;
+  procedureId?: string;
   name: string;
   description?: string;
   serviceCode?: string;
-  hsnCode?: string;
   qty: number;
   unit?: string;
   unitPrice: number;
   discountAmount?: number;
   subtotal?: number;
-  taxRate?: number;
-  cgstAmount?: number;
-  sgstAmount?: number;
-  igstAmount?: number;
   total: number;
   dose?: string;
   duration?: string;
+  batchNumber?: string;
+  expiryDate?: string;
+  hsnCode?: string;
+  sacCode?: string;
+  gstRate?: number;
+  isGstExempt?: boolean;
+  taxableAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  gstAmount?: number;
   returnedQty?: number;
-  itemType?: 'medication' | 'procedure';
-  notes?: string;
 }
 
 export interface DocumentCounter {
@@ -362,6 +372,8 @@ export interface Bill {
   patientId: string;
   patientName: string;
   patientMrn: string;
+  patientAge?: number;
+  patientSex?: string;
   patientSnapshot?: {
     name: string;
     mrn: string;
@@ -373,6 +385,12 @@ export interface Bill {
   department?: string;
   items: BillItem[];
   subtotal: number;
+  taxableAmount?: number;
+  exemptAmount?: number;
+  cgstAmount?: number;
+  sgstAmount?: number;
+  isGstExempt?: boolean;
+  isRetailPharmacy?: boolean;
   discountAmount?: number;
   discountReason?: string;
   tax: number;
@@ -503,6 +521,8 @@ export interface PediatricDosingRule {
   source: 'curated' | 'openfda' | 'who';
   isActive: boolean;
   contraindicatedAllergies?: string[];
+  adultMaxSingleDoseMg?: number | null;
+  adultMaxDailyDoseMg?: number | null;
 }
 
 export interface BrandGenericMasterEntry {
@@ -512,11 +532,43 @@ export interface BrandGenericMasterEntry {
   lastSyncedAt: string;
 }
 
+export interface SafetyPatientContext {
+  mrn?: string;
+  patientId?: string;
+  age?: number;
+  ageMonths?: number;
+  weightKg?: number | null;
+  allergies?: string[];
+}
+
+export interface SafetyRecommendedRange {
+  minSingleMg?: number;
+  maxSingleMg?: number;
+  maxDailyMg?: number;
+  weightKg?: number;
+  isEstimatedWeight?: boolean;
+  guidanceText: string;
+}
+
 export interface SafetyWarning {
-  type: 'no_dosing_rule' | 'dose_too_low' | 'dose_too_high' | 'max_single_dose_exceeded' | 'max_daily_dose_exceeded' | 'age_band_dose_info' | 'weight_band_dose_info' | 'event_based_dose_info' | 'allergy_warning_ignored' | 'contraindicated_allergy';
+  type:
+    | 'no_dosing_rule'
+    | 'dose_too_low'
+    | 'dose_too_high'
+    | 'max_single_dose_exceeded'
+    | 'max_daily_dose_exceeded'
+    | 'age_contraindication'
+    | 'age_band_dose_info'
+    | 'weight_band_dose_info'
+    | 'event_based_dose_info'
+    | 'allergy_warning_ignored'
+    | 'contraindicated_allergy';
   severity: 'important' | 'nit';
+  drugName?: string;
+  medIndex?: number;
   message: string;
   details?: string;
+  recommendedRange?: SafetyRecommendedRange;
 }
 
 export interface SafetyEvaluationResult {
@@ -542,5 +594,7 @@ export interface ClinicSettings {
   address: string;
   phone: string;
   regNumber: string;
+  pharmacyGstin?: string;
+  drugLicenseNo?: string;
   gstNote: string;
 }
